@@ -1,0 +1,17 @@
+{
+  "id": "youtube",
+  "name": "YouTube",
+  "version": "1.1.8",
+  "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты и вход в аккаунт.",
+  "kind": "rust",
+  "main": "plugin",
+  "api": 1,
+  "category": "media",
+  "icon": "music",
+  "provides": [
+    "youtube"
+  ],
+  "author": "YaJarvis",
+  "min_core": "0.10.0",
+  "homepage": "https://github.com/newfpv/yajarvis-plugin-youtube"
+}
