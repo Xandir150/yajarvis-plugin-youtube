@@ -332,10 +332,10 @@ impl Decoder {
             .ok_or_else(|| io::Error::other(format!("Opus: {error}")))
     }
 
-    fn decode(&mut self, packet: &[u8], pcm: &mut [i16]) -> io::Result<usize> {
+    fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> io::Result<usize> {
         let frame_size = (pcm.len() / CHANNELS) as i32;
         let count = unsafe {
-            opus::opus_decode(
+            opus::opus_decode_float(
                 self.0.as_ptr(),
                 packet.as_ptr(),
                 packet.len() as i32,
@@ -407,14 +407,22 @@ fn downmix(data: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn output_command(helper: Option<&Path>) -> tokio::process::Command {
-    match helper {
-        Some(helper) => {
+fn output_command(helper: Option<&Path>, device: Option<&str>) -> tokio::process::Command {
+    match (device, helper) {
+        (Some(dev), _) => {
+            let aplay = if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" };
+            let mut command = tokio::process::Command::new(aplay);
+            command.args([
+                "-q", "-D", dev, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2",
+            ]);
+            command
+        }
+        (None, Some(helper)) => {
             let mut command = tokio::process::Command::new(helper);
             command.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg("48000");
             command
         }
-        None => {
+        (None, None) => {
             let aplay = if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" };
             let mut command = tokio::process::Command::new(aplay);
             command.args([
@@ -431,13 +439,15 @@ fn output_command(helper: Option<&Path>) -> tokio::process::Command {
 struct RoomOutput<'a> {
     services: &'a jarvis_home_common::Callback,
     active: bool,
+    paced: bool,
     probe: Option<Instant>,
     first: bool,
+    device: Option<String>,
 }
 
 impl<'a> RoomOutput<'a> {
     fn new(services: &'a jarvis_home_common::Callback) -> Self {
-        Self { services, active: false, probe: Some(Instant::now()), first: true }
+        Self { services, active: false, paced: true, probe: Some(Instant::now()), first: true, device: None }
     }
 
     async fn route(&mut self, pcm: &[u8]) -> Option<Vec<u8>> {
@@ -454,10 +464,14 @@ impl<'a> RoomOutput<'a> {
         ).await;
         let Ok(Ok(reply)) = response else {
             self.active = false;
+            self.paced = true;
             self.probe = None;
+            self.device = None;
             return None;
         };
+        self.device = reply["device"].as_str().map(str::to_string).filter(|s| !s.is_empty());
         self.active = reply["active"].as_bool().unwrap_or(false);
+        self.paced = reply["paced"].as_bool().unwrap_or(true);
         if !self.active {
             self.probe = Some(Instant::now() + Duration::from_millis(350));
         }
@@ -494,33 +508,46 @@ pub async fn play(
         .next(volume())
         .await?
         .ok_or_else(|| invalid("YouTube не вернул кадры Opus"))?;
-    let mono = helper.is_some();
     let mut mixed = Vec::new();
-    let child = output_command(helper)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut player = Aplay(Some(child));
-    let child = player.0.as_mut().unwrap();
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("Нет входа aplay"))?;
-    let lead = Duration::from_millis(350);
     let mut output = RoomOutput::new(services);
+    let mut player: Option<Aplay> = None;
+    let mut stdin: Option<tokio::process::ChildStdin> = None;
+    let mut current_device: Option<String> = None;
+    let lead = Duration::from_millis(350);
     let mut next_write = Instant::now();
     let mut timestamp = start;
     let mut data = data;
     loop {
-        if !output.active && let Some(deadline) = next_write.checked_sub(lead) {
+        if !(output.active && output.paced) && let Some(deadline) = next_write.checked_sub(lead) {
             tokio::time::sleep_until(deadline.into()).await;
         }
         let local = output.route(data).await;
-        write_frame(&mut stdin, local.as_deref().unwrap_or(data), &mut mixed, mono).await?;
+        if player.is_none() || current_device != output.device {
+            let _ = stdin.take();
+            let _ = player.take();
+            let child = output_command(helper, output.device.as_deref())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut guard = Aplay(Some(child));
+            stdin = Some(
+                guard
+                    .0
+                    .as_mut()
+                    .and_then(|c| c.stdin.take())
+                    .ok_or_else(|| io::Error::other("Нет входа aplay"))?,
+            );
+            player = Some(guard);
+            current_device = output.device.clone();
+        }
+        let mono = helper.is_some() && current_device.is_none();
+        if let Some(ref mut pipe) = stdin {
+            write_frame(pipe, local.as_deref().unwrap_or(data), &mut mixed, mono).await?;
+        }
         // Group playback is already paced by the core's synchronized clock.
-        if output.active {
+        if output.active && output.paced {
             next_write = Instant::now();
         } else {
             next_write = next_write.max(Instant::now()) + Duration::from_secs_f64(data.len() as f64 / BYTES_PER_SEC);
@@ -531,11 +558,17 @@ pub async fn play(
     }
     // Drain in playback order only on natural EOF. Dropping this task on
     // pause, seek or stop must not replay old frames on the next track.
-    while output.active {
+    while output.active && output.paced {
         let Some(tail) = output.route(&[]).await else { break };
-        write_frame(&mut stdin, &tail, &mut mixed, mono).await?;
+        let mono = helper.is_some() && current_device.is_none();
+        if let Some(ref mut pipe) = stdin {
+            write_frame(pipe, &tail, &mut mixed, mono).await?;
+        }
     }
     drop(stdin);
+    let Some(mut child) = player.as_mut().and_then(|g| g.0.take()) else {
+        return Ok(());
+    };
     let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
         .await
         .map_err(|_| io::Error::other("ALSA не завершила воспроизведение"))??;
@@ -546,19 +579,40 @@ pub async fn play(
     }
 }
 
+fn loudness_makeup(loudness_db: Option<f32>) -> f32 {
+    match loudness_db {
+        Some(db) if db.is_finite() && db < -1.0 => {
+            let boost_db = (-db - 1.0).clamp(0.0, 3.8);
+            10f32.powf(boost_db / 20.0).min(1.55)
+        }
+        _ => 1.0,
+    }
+}
+
+fn soft_limit(sample: f32) -> f32 {
+    let a = sample.abs();
+    if a <= 0.94 {
+        sample
+    } else {
+        sample.signum() * (0.94 + 0.06 * ((a - 0.94) / 0.06).tanh())
+    }
+}
+
 pub struct Audio {
     webm: Webm,
     decoder: Decoder,
     first: Option<(usize, i64)>,
     start: f64,
     gain: f32,
+    makeup: f32,
     packet: Vec<u8>,
-    pcm: Vec<i16>,
+    pcm: Vec<f32>,
     out: Vec<u8>,
 }
 impl Audio {
     pub async fn open(client: Client, stream: Stream, start: f64, gain: f32) -> io::Result<Self> {
         tokio::time::sleep_until(stream.ready.into()).await;
+        let makeup = loudness_makeup(stream.loudness_db);
         let offset = if start > 0.5 && stream.duration > 0.0 {
             ((start / stream.duration * stream.length as f64) as u64)
                 .saturating_sub(128 << 10)
@@ -591,8 +645,9 @@ impl Audio {
             first,
             start,
             gain,
+            makeup,
             packet,
-            pcm: vec![0; MAX_FRAME_SAMPLES * CHANNELS],
+            pcm: vec![0.0; MAX_FRAME_SAMPLES * CHANNELS],
             out: vec![0; MAX_FRAME_SAMPLES * CHANNELS * 2],
         })
     }
@@ -620,8 +675,10 @@ impl Audio {
                 self.gain + (target - self.gain) * 0.1
             };
             let samples = count * CHANNELS;
+            let mul = self.gain * self.makeup;
             for (sample, bytes) in self.pcm[..samples].iter().zip(self.out.chunks_exact_mut(2)) {
-                let scaled = (*sample as f32 * self.gain).round().clamp(-32767.0, 32767.0) as i16;
+                let limited = soft_limit(*sample * mul);
+                let scaled = (limited * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
                 bytes.copy_from_slice(&scaled.to_le_bytes());
             }
             return Ok(Some((sec, &self.out[..samples * 2])));
@@ -757,6 +814,8 @@ mod tests {
             ready: Instant::now(),
             itag: 251,
             bitrate: 160_000,
+            loudness_db: None,
+            available_summary: String::new(),
         };
         let client = Client::builder().no_proxy().build().unwrap();
         let mut input = Input::new(client.clone(), stream.clone(), 0);
@@ -821,6 +880,8 @@ mod tests {
             ready: Instant::now(),
             itag: 251,
             bitrate: 160_000,
+            loudness_db: None,
+            available_summary: String::new(),
         };
         let client = Client::builder()
             .no_proxy()
@@ -831,5 +892,22 @@ mod tests {
         let err = input.byte().await.unwrap_err();
         assert!(err.to_string().contains("перенаправление"), "{err}");
         server.abort();
+    }
+
+    #[test]
+    fn loudness_makeup_and_soft_limit_stay_bounded() {
+        assert_eq!(loudness_makeup(None), 1.0);
+        assert_eq!(loudness_makeup(Some(0.5)), 1.0);
+        assert_eq!(loudness_makeup(Some(-0.8)), 1.0);
+        let m5 = loudness_makeup(Some(-5.0));
+        assert!(m5 > 1.4 && m5 <= 1.55, "{m5}");
+        let m20 = loudness_makeup(Some(-20.0));
+        assert!(m20 <= 1.55, "{m20}");
+
+        assert!((soft_limit(0.5) - 0.5).abs() < 1e-6);
+        assert!(soft_limit(1.0) < 1.0 && soft_limit(1.0) > 0.94);
+        assert!(soft_limit(2.0) <= 1.0 && soft_limit(2.0) > 0.94);
+        assert!(soft_limit(-1.0) > -1.0 && soft_limit(-1.0) < -0.94);
+        assert!(soft_limit(-2.0) >= -1.0 && soft_limit(-2.0) < -0.94);
     }
 }

@@ -229,6 +229,58 @@ pub struct Stream {
     pub ready: Instant,
     pub itag: u64,
     pub bitrate: u64,
+    pub loudness_db: Option<f32>,
+    pub available_summary: String,
+}
+
+fn is_studio_audio_candidate(query_lower: &str, track: &Track) -> bool {
+    let title = track.title.to_lowercase();
+    let author = track.author.to_lowercase();
+    let live_asked = ["live", "concert", "концерт", "cover", "кавер", "remix", "ремикс", "bass boosted", "slowed", "8d"]
+        .iter()
+        .any(|k| query_lower.contains(k));
+    if !live_asked
+        && ["live", "концерт", "cover", "кавер", "remix", "ремикс", "bass boosted", "slowed", "8d audio"]
+            .iter()
+            .any(|k| title.contains(k))
+    {
+        return false;
+    }
+    let studio = author.trim().ends_with("- topic")
+        || title.contains("official audio")
+        || title.contains("официальное аудио")
+        || title.contains("(audio)")
+        || author.contains("vevo");
+    if !studio {
+        return false;
+    }
+    let haystack = format!("{title} {author}");
+    let mut has_long_word = false;
+    let mut matched = false;
+    for w in query_lower.split(|c: char| !c.is_alphanumeric()) {
+        if w.chars().count() >= 3 {
+            has_long_word = true;
+            if haystack.contains(w) {
+                matched = true;
+                break;
+            }
+        }
+    }
+    matched || !has_long_word
+}
+
+fn promote_studio_audio(query: &str, tracks: &mut [Track]) {
+    if tracks.len() < 2 {
+        return;
+    }
+    let ql = query.trim().to_lowercase();
+    if is_studio_audio_candidate(&ql, &tracks[0]) {
+        return;
+    }
+    let limit = tracks.len().min(6);
+    if let Some(idx) = (1..limit).find(|&i| is_studio_audio_candidate(&ql, &tracks[i])) {
+        tracks[..=idx].rotate_right(1);
+    }
 }
 pub struct Remote {
     host: Arc<Host>,
@@ -276,6 +328,7 @@ impl Remote {
             let mut result = vec![];
             organic(section, &mut result, &mut HashSet::new(), 0);
             if !result.is_empty() {
+                promote_studio_audio(query, &mut result);
                 return Ok(result);
             }
         }
@@ -659,15 +712,19 @@ impl Remote {
         headers: HeaderMap,
         max_tracks: usize,
     ) -> Result<Vec<Track>, String> {
-        if !valid_playlist_id(playlist_id) {
-            return Err("Неверный ID плейлиста YouTube".into());
-        }
+        let playlist_id = normalize_playlist_id(playlist_id)
+            .ok_or("Неверный ID плейлиста YouTube")?;
+        let browse_id = if playlist_id.starts_with("FE") || playlist_id.starts_with("VL") {
+            playlist_id.clone()
+        } else {
+            format!("VL{playlist_id}")
+        };
         let limit = max_tracks.clamp(1, 100);
         let bearer = has_bearer(&headers);
         let mut tracks = Vec::new();
         let mut seen = HashSet::new();
         let mut visited_tokens = HashSet::new();
-        let mut body = json!({"browseId": format!("VL{playlist_id}")});
+        let mut body = json!({"browseId": browse_id});
         let mut first_err: Option<String> = None;
         for page_idx in 0..3 {
             match self.browse_request(body, headers.clone()).await {
@@ -694,8 +751,8 @@ impl Remote {
                 }
             }
         }
-        if tracks.is_empty() && bearer && !matches!(playlist_id, "LM" | "LL") {
-            match self.data_api_playlist_items(playlist_id, &headers, limit).await {
+        if tracks.is_empty() && bearer && !matches!(playlist_id.as_str(), "LM" | "LL") {
+            match self.data_api_playlist_items(&playlist_id, &headers, limit).await {
                 Ok(api_tracks) if !api_tracks.is_empty() => return Ok(api_tracks),
                 Ok(_) if first_err.is_none() => return Ok(Vec::new()),
                 Err(e) if e.contains("войти заново") => return Err(e),
@@ -759,7 +816,7 @@ impl Remote {
             ["sectionListRenderer"]["contents"];
         Ok(parse_playlists(section))
     }
-    pub async fn related(&self, id: &str, mut headers: HeaderMap) -> Result<Vec<Track>, String> {
+    pub async fn mix(&self, id: &str, mut headers: HeaderMap) -> Result<Vec<Track>, String> {
         strip_bearer(&mut headers);
         let client = self.host.client().await?;
         let data = post(
@@ -771,10 +828,15 @@ impl Remote {
         )
         .await?;
         self.note_visitor(&data);
-        let tracks = parse_related_response(&data, id);
+        Ok(parse_mix(&data, id))
+    }
+    pub async fn related(&self, id: &str, mut headers: HeaderMap) -> Result<Vec<Track>, String> {
+        let tracks = self.mix(id, headers.clone()).await?;
         if !tracks.is_empty() {
             return Ok(tracks);
         }
+        strip_bearer(&mut headers);
+        let client = self.host.client().await?;
         let fallback = post(
             &client,
             "next",
@@ -853,6 +915,9 @@ impl Remote {
             Err(e) if !auth.is_empty() || login_required(&e) => Err(e),
             Err(error) => {
                 log::debug!("YouTube: телевизионный плеер недоступен: {error}");
+                if prefer_tv {
+                    return Err(error);
+                }
                 match backup {
                     Some(Ok(value)) => Ok(value),
                     Some(Err(_)) => Err(error),
@@ -1025,6 +1090,37 @@ fn thumb_url(item: &Value) -> String {
         .map(|(url, _)| url)
         .unwrap_or_default()
 }
+// Shorts can use ordinary playlist video renderers. Only trust explicit
+// markers or a portrait video thumbnail, never the length of a song alone.
+fn shorts_metadata(value: &Value, depth: u8) -> bool {
+    if depth > 12 { return false; }
+    match value {
+        Value::Array(items) => items.iter().any(|v| shorts_metadata(v, depth + 1)),
+        Value::Object(map) => {
+            if let (Some(w), Some(h), Some(url)) = (value["width"].as_u64(), value["height"].as_u64(), value["url"].as_str())
+                && w > 0 && h > w && url.contains("/vi") {
+                return true;
+            }
+            map.iter().any(|(key, v)| match key.as_str() {
+                "reelWatchEndpoint" | "shortsLockupViewModel" | "shortsVideoRenderer" => true,
+                "isShort" | "isShorts" => v == true,
+                "url" | "canonicalBaseUrl" => v.as_str().is_some_and(|s| s.contains("/shorts/")),
+                "style" | "webPageType" | "iconType" | "badgeStyle" => v.as_str().is_some_and(|s| s.contains("SHORTS")),
+                "menu" | "trackingParams" => false,
+                _ => shorts_metadata(v, depth + 1),
+            })
+        }
+        _ => false,
+    }
+}
+
+fn shorts_label(title: &str, author: &str) -> bool {
+    let title = title.to_lowercase();
+    let author = author.to_lowercase();
+    ["#shorts", "#ytshorts", "#шортс", "#youtubeshorts"].iter().any(|tag| title.contains(tag))
+        || author.ends_with("_shorts") || author.ends_with(" shorts")
+}
+
 fn parse_data_api_tracks(items: &Value, direct_video: bool, limit: usize) -> Vec<Track> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1053,6 +1149,7 @@ fn parse_data_api_tracks(items: &Value, direct_video: bool, limit: usize) -> Vec
             .unwrap_or("")
             .trim()
             .to_string();
+        if shorts_metadata(item, 0) || shorts_label(title, &author) { continue; }
         out.push(Track {
             id: id.to_string(),
             title: title.chars().take(300).collect(),
@@ -1147,16 +1244,22 @@ fn is_music_only_track(track: &Track) -> bool {
     .any(|tag| title.contains(tag))
 }
 
-pub(crate) fn parse_related_response(data: &Value, seed_id: &str) -> Vec<Track> {
+fn parse_mix(data: &Value, seed_id: &str) -> Vec<Track> {
     let playlist_contents =
         &data["contents"]["twoColumnWatchNextResults"]["playlist"]["playlist"]["contents"];
     let mut mix = Vec::new();
-    organic(
+    organic_limit(
         playlist_contents,
         &mut mix,
         &mut HashSet::from([seed_id.to_owned()]),
         0,
+        50,
     );
+    mix
+}
+
+pub(crate) fn parse_related_response(data: &Value, seed_id: &str) -> Vec<Track> {
+    let mix = parse_mix(data, seed_id);
     if !mix.is_empty() {
         return mix;
     }
@@ -1164,11 +1267,12 @@ pub(crate) fn parse_related_response(data: &Value, seed_id: &str) -> Vec<Track> 
     let items = &data["contents"]["twoColumnWatchNextResults"]["secondaryResults"]
         ["secondaryResults"]["results"];
     let mut videos = Vec::new();
-    organic(
+    organic_limit(
         items,
         &mut videos,
         &mut HashSet::from([seed_id.to_owned()]),
         0,
+        50,
     );
     let non_music: Vec<Track> = videos
         .iter()
@@ -1214,6 +1318,7 @@ pub(crate) fn organic_limit(
                 let Some(item) = value.get(name) else {
                     continue;
                 };
+                if shorts_metadata(item, 0) { return; }
                 let track = match name {
                     "lockupViewModel" if item["contentType"] == "LOCKUP_CONTENT_TYPE_VIDEO" => {
                         let meta = &item["metadata"]["lockupMetadataViewModel"];
@@ -1251,6 +1356,7 @@ pub(crate) fn organic_limit(
                     }
                 };
                 if let Some(track) = track
+                    && !shorts_label(&track.title, &track.author)
                     && seen.insert(track.id.clone())
                 {
                     out.push(track);
@@ -1426,57 +1532,58 @@ pub(crate) fn parse_playlists(value: &Value) -> Vec<Playlist> {
             Value::Object(map) => {
                 if let Some(tile) = map.get("tileRenderer") {
                     if tile["contentType"] == "TILE_CONTENT_TYPE_PLAYLIST" {
-                        let id = tile["onSelectCommand"]["watchEndpoint"]["playlistId"]
+                        let raw_id = tile["onSelectCommand"]["watchEndpoint"]["playlistId"]
                             .as_str()
-                            .or_else(|| {
-                                tile["onSelectCommand"]["browseEndpoint"]["browseId"]
-                                    .as_str()
-                                    .map(|s| s.strip_prefix("VL").unwrap_or(s))
-                            })
+                            .or_else(|| tile["onSelectCommand"]["browseEndpoint"]["browseId"].as_str())
                             .unwrap_or("");
+                        let id = normalize_playlist_id(raw_id).unwrap_or_default();
                         let title = label(&tile["metadata"]["tileMetadataRenderer"]["title"]);
                         let lines0 = &tile["metadata"]["tileMetadataRenderer"]["lines"][0];
                         let count = find(lines0, "lineItemRenderer", 0)
                             .map(|n| label(&n["text"]))
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| label(lines0));
-                        push_playlist(id, title, count, thumb_url(tile), out, seen);
+                        push_playlist(&id, title, count, thumb_url(tile), out, seen);
                     }
                     return;
                 }
                 for key in ["gridPlaylistRenderer", "playlistRenderer", "compactPlaylistRenderer"] {
                     if let Some(item) = map.get(key) {
-                        let id = item["playlistId"]
+                        let raw_id = item["playlistId"]
                             .as_str()
-                            .or_else(|| {
-                                item["navigationEndpoint"]["browseEndpoint"]["browseId"]
-                                    .as_str()
-                                    .map(|s| s.strip_prefix("VL").unwrap_or(s))
-                            })
+                            .or_else(|| item["navigationEndpoint"]["watchEndpoint"]["playlistId"].as_str())
+                            .or_else(|| item["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str())
                             .unwrap_or("");
+                        let id = normalize_playlist_id(raw_id).unwrap_or_default();
                         let title = label(&item["title"]);
                         let count = ["videoCountShortText", "videoCountText"]
                             .into_iter()
                             .map(|k| label(&item[k]))
                             .find(|s| !s.is_empty())
                             .unwrap_or_default();
-                        push_playlist(id, title, count, thumb_url(item), out, seen);
+                        push_playlist(&id, title, count, thumb_url(item), out, seen);
                         return;
                     }
                 }
                 if let Some(lockup) = map.get("lockupViewModel") {
                     if lockup["contentType"] == "LOCKUP_CONTENT_TYPE_PLAYLIST" {
-                        let id = lockup["contentId"]
-                            .as_str()
-                            .map(|s| s.strip_prefix("VL").unwrap_or(s))
-                            .unwrap_or("");
+                        let tap = &lockup["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"];
+                        let id = [
+                            lockup["contentId"].as_str(),
+                            tap["browseEndpoint"]["browseId"].as_str(),
+                            tap["watchEndpoint"]["playlistId"].as_str(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find_map(normalize_playlist_id)
+                        .unwrap_or_default();
                         let title = label(
                             &lockup["metadata"]["lockupMetadataViewModel"]["title"]["content"],
                         );
                         let count = find(lockup, "thumbnailBadgeViewModel", 0)
                             .map(|b| label(&b["text"]))
                             .unwrap_or_default();
-                        push_playlist(id, title, count, thumb_url(lockup), out, seen);
+                        push_playlist(&id, title, count, thumb_url(lockup), out, seen);
                     }
                     return;
                 }
@@ -1560,7 +1667,7 @@ pub(crate) fn parse_search_items(
         }
         Value::Object(map) => {
             if let Some(video) = map.get("videoRenderer") {
-                if allow_video {
+                if allow_video && !shorts_metadata(video, 0) {
                     let id = video["videoId"].as_str().unwrap_or("");
                     let title = label(&video["title"]);
                     if valid_id(id)
@@ -1572,6 +1679,7 @@ pub(crate) fn parse_search_items(
                             .map(|k| label(&video[k]))
                             .find(|s| !s.is_empty())
                             .unwrap_or_default();
+                        if shorts_label(&title, &author) { return; }
                         let mut duration = label(&video["lengthText"]);
                         if duration.is_empty() && has_live_badge(video) {
                             duration = "Эфир".into();
@@ -1603,16 +1711,14 @@ pub(crate) fn parse_search_items(
             }
             if let Some(pl) = map.get("playlistRenderer") {
                 if allow_playlist {
-                    let id = pl["playlistId"]
+                    let raw_id = pl["playlistId"]
                         .as_str()
-                        .or_else(|| {
-                            pl["navigationEndpoint"]["browseEndpoint"]["browseId"]
-                                .as_str()
-                                .map(|s| s.strip_prefix("VL").unwrap_or(s))
-                        })
+                        .or_else(|| pl["navigationEndpoint"]["watchEndpoint"]["playlistId"].as_str())
+                        .or_else(|| pl["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str())
                         .unwrap_or("");
+                    let id = normalize_playlist_id(raw_id).unwrap_or_default();
                     let title = label(&pl["title"]);
-                    if valid_playlist_id(id)
+                    if !id.is_empty()
                         && !id.starts_with("RD")
                         && !title.is_empty()
                         && seen.insert(format!("playlist:{id}"))
@@ -1629,7 +1735,7 @@ pub(crate) fn parse_search_items(
                             .unwrap_or_default();
                         out.push(SearchItem {
                             kind: "playlist".into(),
-                            id: id.into(),
+                            id,
                             title,
                             author,
                             duration: String::new(),
@@ -1690,18 +1796,24 @@ pub(crate) fn parse_search_items(
                         });
                     }
                 } else if ctype == "LOCKUP_CONTENT_TYPE_PLAYLIST" && allow_playlist {
-                    let id = lockup["contentId"]
-                        .as_str()
-                        .map(|s| s.strip_prefix("VL").unwrap_or(s))
-                        .unwrap_or("");
-                    if valid_playlist_id(id)
+                    let tap = &lockup["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"];
+                    let id = [
+                        lockup["contentId"].as_str(),
+                        tap["browseEndpoint"]["browseId"].as_str(),
+                        tap["watchEndpoint"]["playlistId"].as_str(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find_map(normalize_playlist_id)
+                    .unwrap_or_default();
+                    if !id.is_empty()
                         && !id.starts_with("RD")
                         && !title.is_empty()
                         && seen.insert(format!("playlist:{id}"))
                     {
                         out.push(SearchItem {
                             kind: "playlist".into(),
-                            id: id.into(),
+                            id,
                             title,
                             author,
                             duration: String::new(),
@@ -1744,6 +1856,41 @@ pub(crate) fn parse_search_items(
         _ => {}
     }
 }
+pub fn normalize_playlist_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(parsed) = playlist_id_from_any_url(s) {
+        return Some(parsed);
+    }
+    let clean = s.strip_prefix("VL").filter(|rest| valid_playlist_id(rest)).unwrap_or(s);
+    valid_playlist_id(clean).then(|| clean.to_string())
+}
+
+fn playlist_id_from_any_url(raw: &str) -> Option<String> {
+    let url = Url::parse(raw.trim())
+        .or_else(|_| Url::parse(&format!("https://{}", raw.trim())))
+        .ok()?;
+    if !matches!(url.scheme(), "https" | "http")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host != "youtube.com" && !host.ends_with(".youtube.com") && host != "youtu.be" {
+        return None;
+    }
+    url.query_pairs()
+        .find(|(k, _)| k == "list")
+        .and_then(|(_, v)| {
+            let trimmed = v.trim();
+            let clean = trimmed.strip_prefix("VL").filter(|r| valid_playlist_id(r)).unwrap_or(trimmed);
+            valid_playlist_id(clean).then(|| clean.to_string())
+        })
+}
+
 pub fn valid_playlist_id(id: &str) -> bool {
     (2..=180).contains(&id.len())
         && id
@@ -1871,6 +2018,38 @@ async fn formats(
         title,
         author,
     };
+    let mut audio_pairs: Vec<(u64, u64)> = data["streamingData"]["adaptiveFormats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["mimeType"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("audio/"))
+        })
+        .filter_map(|item| {
+            let itag = item["itag"].as_u64()?;
+            let rate = item["averageBitrate"]
+                .as_u64()
+                .or_else(|| item["bitrate"].as_u64())
+                .unwrap_or(0);
+            Some((itag, rate / 1000))
+        })
+        .collect();
+    audio_pairs.sort_by_key(|&(itag, kbps)| std::cmp::Reverse((kbps, itag)));
+    let mut seen_itags = HashSet::new();
+    audio_pairs.retain(|(itag, _)| seen_itags.insert(*itag));
+    let available_summary = audio_pairs
+        .into_iter()
+        .take(6)
+        .map(|(itag, kbps)| format!("{itag}:{kbps}k"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let loudness_db = data["playerConfig"]["audioConfig"]["loudnessDb"]
+        .as_f64()
+        .map(|v| v as f32);
+
     let mut candidates: Vec<_> = data["streamingData"]["adaptiveFormats"]
         .as_array()
         .into_iter()
@@ -1887,9 +2066,11 @@ async fn formats(
             .as_u64()
             .or_else(|| v["bitrate"].as_u64())
             .unwrap_or(0);
+        let high_quality = v["audioQuality"].as_str() == Some("AUDIO_QUALITY_HIGH");
         std::cmp::Reverse((
             v["audioTrack"]["audioIsDefault"] != false,
             v["isDrc"] != true,
+            high_quality,
             rate,
             v["itag"].as_u64(),
         ))
@@ -1911,6 +2092,7 @@ async fn formats(
             .as_u64()
             .or_else(|| item["bitrate"].as_u64())
             .unwrap_or(0);
+        let fmt_loudness = loudness_db.or_else(|| item["loudnessDb"].as_f64().map(|v| v as f32));
         return Ok((
             track,
             Stream {
@@ -1922,6 +2104,8 @@ async fn formats(
                 ready,
                 itag: item["itag"].as_u64().unwrap(),
                 bitrate,
+                loudness_db: fmt_loudness,
+                available_summary,
             },
         ));
     }
@@ -2183,6 +2367,27 @@ mod tests {
         assert_eq!(parsed[3].title, "Deep Focus");
         assert_eq!(parsed[3].count, "25 видео");
         assert_eq!(parsed[3].thumb, "https://i.ytimg.com/vi/3/hqdefault.jpg");
+    }
+
+    #[test]
+    fn music_queue_skips_shorts_but_keeps_short_songs() {
+        let mut rows = Vec::new();
+        for (i, extra) in [
+            json!({"navigationEndpoint":{"reelWatchEndpoint":{}}}),
+            json!({"thumbnailOverlays":[{"thumbnailOverlayTimeStatusRenderer":{"style":"SHORTS"}}]}),
+            json!({"navigationEndpoint":{"commandMetadata":{"webCommandMetadata":{"url":"/shorts/demo"}}}}),
+            json!({"title":{"simpleText":"Клип #Shorts"}}),
+            json!({"thumbnail":{"thumbnails":[{"width":120,"height":210,"url":"https://i.ytimg.com/vi/x/1.jpg"}]}}),
+            json!({"lengthSeconds":"45"}),
+        ].into_iter().enumerate() {
+            let mut item = json!({"videoId":format!("v{i:010}"), "title":{"simpleText":"Intro"}});
+            item.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            rows.push(json!({"playlistVideoRenderer":item}));
+        }
+        let mut tracks = vec![];
+        organic_limit(&Value::Array(rows), &mut tracks, &mut HashSet::new(), 0, 50);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "v0000000005");
     }
 
     #[test]
@@ -2510,5 +2715,67 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["vid00000010", "vid00000012", "vid00000013"]
         );
+    }
+
+    #[test]
+    fn normalizes_youtube_playlist_ids_from_vl_and_urls() {
+        assert_eq!(normalize_playlist_id("PL123456").as_deref(), Some("PL123456"));
+        assert_eq!(normalize_playlist_id("VLPL123456").as_deref(), Some("PL123456"));
+        assert_eq!(normalize_playlist_id("VLLM").as_deref(), Some("LM"));
+        assert_eq!(normalize_playlist_id("WL").as_deref(), Some("WL"));
+        assert_eq!(
+            normalize_playlist_id("https://www.youtube.com/playlist?list=VLOLAK5uy_abc123").as_deref(),
+            Some("OLAK5uy_abc123")
+        );
+        assert_eq!(
+            normalize_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLxyz_99").as_deref(),
+            Some("PLxyz_99")
+        );
+        assert_eq!(normalize_playlist_id("https://youtu.be/dQw4w9WgXcQ?list=PL999").as_deref(), Some("PL999"));
+        assert_eq!(normalize_playlist_id("   "), None);
+    }
+
+    #[tokio::test]
+    async fn formats_prefers_high_quality_opus_and_captures_loudness_and_studio_search() {
+        let player_resp = json!({
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"title": "Track", "author": "Artist - Topic"},
+            "playerConfig": {"audioConfig": {"loudnessDb": -4.2}},
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 134000,
+                        "audioQuality": "AUDIO_QUALITY_MEDIUM",
+                        "url": "https://rr1---sn-test.googlevideo.com/med",
+                        "approxDurationMs": "120000"
+                    },
+                    {
+                        "itag": 774,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 256000,
+                        "audioQuality": "AUDIO_QUALITY_HIGH",
+                        "url": "https://rr1---sn-test.googlevideo.com/hi",
+                        "approxDurationMs": "120000"
+                    }
+                ]
+            }
+        });
+        let (_track, stream) = formats(&player_resp, "id123456789", "TVHTML5", "tv", None, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(stream.itag, 774);
+        assert_eq!(stream.bitrate, 256000);
+        assert_eq!(stream.loudness_db, Some(-4.2));
+        assert!(stream.available_summary.contains("774:256k"));
+        assert!(stream.available_summary.contains("251:134k"));
+
+        let mut search_list = vec![
+            Track { id: "a".into(), title: "Группа крови live на концерте".into(), author: "FanChannel".into() },
+            Track { id: "b".into(), title: "Группа крови".into(), author: "Кино - Topic".into() },
+        ];
+        promote_studio_audio("Кино Группа крови", &mut search_list);
+        assert_eq!(search_list[0].id, "b");
     }
 }

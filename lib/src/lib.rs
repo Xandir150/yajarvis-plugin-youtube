@@ -7,8 +7,8 @@ use account::{Account, COOKIES};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use jarvis_home_common::{Host, load, normal, random, save, text};
 use remote::{
-    Playlist, Remote, SearchFilter, SearchItem, Stream, Track, playlist_id_from_url, valid_id,
-    valid_playlist_id, video_id,
+    Playlist, Remote, SearchFilter, SearchItem, Stream, Track, normalize_playlist_id,
+    playlist_id_from_url, valid_id, video_id,
 };
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -79,11 +79,99 @@ struct State {
     proposal: Option<(Instant, VecDeque<Track>)>,
     personal: bool,
     repeat: bool,
+    repeat_all: bool,
+    playlist: bool,
+    played: VecDeque<Track>,
     error: String,
     task: Option<JoinHandle<()>>,
 }
 
 impl State {
+    // Append only. The user can move or remove tracks while a mix is loading.
+    fn append_related(&mut self, items: Vec<Track>, seen: &mut HashSet<String>) -> usize {
+        seen.insert(self.track.id.clone());
+        seen.extend(self.queue.iter().chain(&self.related).map(|t| t.id.clone()));
+        let before = self.related.len();
+        for t in items {
+            if self.queue.len() + self.related.len() >= 50 { break; }
+            if !self.history.contains_key(&t.id) && seen.insert(t.id.clone()) {
+                self.related.push_back(t);
+            }
+        }
+        self.related.len() - before
+    }
+
+    fn repeat_mode(&self) -> &'static str {
+        if self.repeat { "one" } else if self.repeat_all { "all" } else { "off" }
+    }
+
+    fn set_repeat(&mut self, args: &Value) {
+        self.repeat_all = args["mode"] == "all";
+        self.repeat = match args["mode"].as_str() {
+            Some(mode) => mode == "one",
+            None => args["on"].as_bool().unwrap_or(!self.repeat),
+        };
+        // A temporary loop must not turn a radio session into a finite playlist.
+        if !self.repeat_all && !self.playlist {
+            self.played.clear();
+        }
+    }
+
+    fn remember_current(&mut self) {
+        if !self.track.id.is_empty() && (self.playlist || self.repeat_all || !self.queue.is_empty()) {
+            self.played.push_back(self.track.clone());
+        }
+    }
+
+    fn advance_queue(&mut self) -> Option<Track> {
+        if self.queue.is_empty() && !self.repeat_all {
+            return None;
+        }
+        self.remember_current();
+        if self.queue.is_empty() {
+            if !self.playlist && !self.related.is_empty() {
+                return self.related.pop_front();
+            }
+            self.queue = std::mem::take(&mut self.played);
+        }
+        self.queue.pop_front()
+    }
+
+    // Indices refer to the displayed prefix of the queue, followed by radio picks.
+    fn edit_queue(&mut self, op: &str, args: &Value, radio: bool) -> Result<Track, String> {
+        let changed = "Очередь уже изменилась";
+        let index = |field: &str| args[field].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or(changed);
+        let from = index("index")?;
+        let to = if op == "queue_move" { index("to")? } else { from };
+        let get = |i| self.queue.get(i).or_else(|| {
+            if radio { self.related.get(i.checked_sub(self.queue.len())?) } else { None }
+        });
+        let item = get(from).ok_or(changed)?;
+        if args["expected"].as_str().is_some_and(|id| id != item.id)
+            || (op == "queue_move" && args["target"].as_str() != Some(&get(to).ok_or(changed)?.id))
+        {
+            return Err(changed.into());
+        }
+        let count = self.queue.len();
+        let item = if from < count {
+            self.queue.remove(from).unwrap()
+        } else {
+            self.related.remove(from - count).unwrap()
+        };
+        if op == "queue_move" {
+            if from >= count && to >= count {
+                self.related.insert(to - count, item.clone());
+            } else {
+                // A manual move across the boundary pins the chosen order.
+                while self.queue.len() < to {
+                    self.queue.push_back(self.related.pop_front().unwrap());
+                }
+                self.queue.insert(to, item.clone());
+            }
+        }
+        Ok(item)
+    }
+
     fn playing(&self) -> bool {
         matches!(self.phase, Phase::Playing | Phase::Buffering)
     }
@@ -116,7 +204,7 @@ impl State {
             .queue
             .iter()
             .chain(self.related.iter().filter(|_| radio))
-            .take(20)
+            .take(50)
             .collect();
         let mut history: Vec<_> = self.history.values().collect();
         history.sort_by_key(|entry| std::cmp::Reverse(&entry.updated));
@@ -140,7 +228,7 @@ impl State {
             "loading":matches!(self.phase, Phase::Loading | Phase::Buffering), "track":if active{self.track.clone()}else{Track::default()},
             "pos":if active{self.pos}else{0.0}, "dur":if active{self.dur()}else{0.0},
             "client":self.stream.as_ref().map_or("",|v|v.client), "next":next, "queue":self.queue.len(),
-            "radio":radio, "repeat":self.repeat, "liked":liked, "liked_ids":liked_ids, "history":history, "error":self.error
+            "radio":radio, "can_reorder":true, "repeat_mode":self.repeat_mode(), "repeat":self.repeat, "liked":liked, "liked_ids":liked_ids, "history":history, "error":self.error
         })
     }
 }
@@ -501,16 +589,26 @@ impl Youtube {
     }
 
     async fn resolve(&self, track: Track, prefer_tv: bool) -> Result<(Track, Stream), String> {
-        let anonymous = self.remote.resolve(&track.id, HeaderMap::new(), prefer_tv).await;
-        let (mut info, stream) = match anonymous {
-            Ok(value) => value,
-            Err(e) => {
-                let auth = self.account.headers(false).await?;
-                if auth.is_empty() {
-                    return Err(e);
-                }
-                self.remote.resolve(&track.id, auth, true).await?
+        let auth = match self.account.headers(false).await {
+            Ok(headers) => headers,
+            Err(error) => {
+                log::warn!("YouTube: не удалось получить токен аккаунта ({error}), пробую без авторизации");
+                HeaderMap::new()
             }
+        };
+        let (mut info, stream) = if !auth.is_empty() {
+            match self.remote.resolve(&track.id, auth, true).await {
+                Ok(value) => value,
+                Err(error) => {
+                    log::warn!("YouTube: авторизованный TVHTML5 не сработал ({error}), пробую резервный путь");
+                    match self.remote.resolve(&track.id, HeaderMap::new(), prefer_tv).await {
+                        Ok(value) => value,
+                        Err(_) => return Err(error),
+                    }
+                }
+            }
+        } else {
+            self.remote.resolve(&track.id, HeaderMap::new(), prefer_tv).await?
         };
         if needs_title(&info) && !needs_title(&track) {
             info.title = track.title;
@@ -647,7 +745,6 @@ impl Youtube {
                 if state.generation != generation {
                     return;
                 }
-                let same_track = state.track.id == track.id;
                 state.track = track.clone();
                 state.stream = Some(source.clone());
                 state.pos = start;
@@ -658,24 +755,33 @@ impl Youtube {
                 };
                 self.wake.notify_one();
                 state.personal |= interesting("", &track);
-                if !radio || state.personal {
+                if !radio || state.personal || state.playlist {
                     state.related.clear();
                 } else if !pending.is_empty() {
                     state.related = pending.clone();
-                } else if !same_track {
-                    state.related.clear();
                 }
                 radio
+                    && !state.repeat_all
                     && !state.personal
-                    && pending.is_empty()
-                    && state.queue.len() < 20
-                    && state.related.is_empty()
+                    && !state.playlist
+                    && state.queue.len() + state.related.len() < 50
+            };
+            let loud = source
+                .loudness_db
+                .map(|v| format!(", loudness {v:+.1} дБ"))
+                .unwrap_or_default();
+            let avail = if source.available_summary.is_empty() {
+                String::new()
+            } else {
+                format!(" [форматы: {}]", source.available_summary)
             };
             log::info!(
-                "YouTube: аудио {} Opus itag={} {} кбит/с 48 кГц стерео",
+                "YouTube: аудио {} Opus itag={} {} кбит/с 48 кГц стерео{}{}",
                 source.client,
                 source.itag,
-                source.bitrate / 1000
+                source.bitrate / 1000,
+                loud,
+                avail
             );
             let repeat_source = source.clone();
             let mut sent = false;
@@ -722,17 +828,7 @@ impl Youtube {
                             let service = self.clone();
                             let seed = track.id.clone();
                             tokio::spawn(async move {
-                                let Ok(items) = service.related(&seed).await else {
-                                    return;
-                                };
-                                let mut state = service.state.lock().unwrap();
-                                if state.generation == generation
-                                    && state.track.id == seed
-                                    && state.playing()
-                                {
-                                    state.related = items.into();
-                                    service.wake.notify_one();
-                                }
+                                service.fill_related(generation, seed).await;
                             });
                         }
                         if let Some(notify) = notify.take() {
@@ -747,20 +843,26 @@ impl Youtube {
                 Err(error) => {
                     last = error.to_string();
                     log::warn!("YouTube: воспроизведение {last}");
-                    // CDNs sometimes rotate a URL or reject ANDROID_VR at ~60s. Resume via TVHTML5 at the last audible position.
-                    if (sent || reused_stream)
-                        && retries < 3
-                        && (last.contains("(403") || last.contains("оборвалось"))
-                    {
+                    let (retry, next_force_tv) = should_retry_playback(
+                        sent,
+                        reused_stream,
+                        force_tv,
+                        retries as u8,
+                        &repeat_source.client,
+                        &last,
+                    );
+                    if retry {
                         retries += 1;
                         if sent {
                             start = self.state.lock().unwrap().pos;
                         }
-                        if repeat_source.client == "ANDROID_VR" {
-                            force_tv = true;
-                        } else if last.contains("(403") {
+                        if repeat_source.client == "ANDROID_VR" && last.contains("(403") {
+                            log::warn!("YouTube: ANDROID_VR отдал 403 (вероятно нужен PO-токен), переключаюсь на TVHTML5");
+                        }
+                        if repeat_source.client != "ANDROID_VR" && last.contains("(403") {
                             self.remote.invalidate_player_cache();
                         }
+                        force_tv = next_force_tv;
                         keep_playing = true;
                         pending.push_front(track.clone());
                         continue;
@@ -800,6 +902,8 @@ impl Youtube {
             if let Some(bytes) = save_bytes {
                 self.persist_progress_sync(bytes).await;
             }
+            // The shared list may have been edited while playing, even on repeat.
+            pending.clear();
             if repeat_now {
                 if repeat_source.ready.elapsed() < Duration::from_secs(1800) {
                     stream = Some(repeat_source);
@@ -813,13 +917,15 @@ impl Youtube {
                 if state.generation != generation {
                     return;
                 }
-                if let Some(next) = state.queue.pop_front() {
+                if let Some(next) = state.advance_queue() {
                     (Some(next), false, VecDeque::new())
+                } else if state.playlist {
+                    break;
                 } else if state.personal {
                     (None, true, VecDeque::new())
                 } else if radio {
                     (
-                        pending.pop_front(),
+                        None,
                         false,
                         std::mem::take(&mut state.related),
                     )
@@ -872,6 +978,44 @@ impl Youtube {
         }
     }
 
+    async fn fill_related(&self, generation: u64, seed: String) {
+        // Publish the first page immediately. Supplement short pages using
+        // only mixes from this queue, never the home recommendations feed.
+        let mut seen = HashSet::new();
+        let mut queried = HashSet::new();
+        let valid = |s: &State| {
+            s.track.id == seed && !s.playlist && !s.personal && !s.repeat_all
+                && ((s.generation == generation && s.playing())
+                    || (s.generation == generation.wrapping_add(1) && s.phase == Phase::Paused))
+        };
+        for page in 0..5 {
+            let id = {
+                let state = self.state.lock().unwrap();
+                if !valid(&state) || state.related.len() + state.queue.len() >= 50 { return; }
+                seen.extend(state.queue.iter().chain(&state.related).map(|t| t.id.clone()));
+                if page == 0 && state.related.is_empty() {
+                    seed.clone()
+                } else if let Some(t) = state.related.iter().rev().find(|t| !queried.contains(&t.id)) {
+                    t.id.clone()
+                } else {
+                    return;
+                }
+            };
+            queried.insert(id.clone());
+            let items = if id == seed {
+                self.related(&id).await
+            } else {
+                self.remote.mix(&id, self.account.web_headers()).await
+            };
+            let Ok(items) = items else { return };
+            let mut state = self.state.lock().unwrap();
+            if !valid(&state) { return; }
+            if state.append_related(items, &mut seen) > 0 {
+                self.wake.notify_one();
+            }
+        }
+    }
+
     async fn related(&self, id: &str) -> Result<Vec<Track>, String> {
         let auth = self.account.web_headers();
         let tracks = match self.remote.related(id, auth.clone()).await {
@@ -883,7 +1027,7 @@ impl Youtube {
         Ok(tracks
             .into_iter()
             .filter(|t| !state.history.contains_key(&t.id))
-            .take(12)
+            .take(50)
             .collect())
     }
 
@@ -936,18 +1080,26 @@ impl Youtube {
                 self.state.lock().unwrap().personal = false;
                 (vec![track], 0.0)
             }
+            "queue_play" => {
+                let radio = self.radio().await;
+                let mut state = self.state.lock().unwrap();
+                let track = state.edit_queue(op, args, radio)?;
+                state.remember_current();
+                (vec![track], 0.0)
+            }
             "next" => {
                 let radio = self.radio().await;
-                let (queued, seed) = {
+                let (queued, seed, radio) = {
                     let mut state = self.state.lock().unwrap();
-                    let next = state.queue.pop_front().or_else(|| {
+                    let radio = radio && !state.playlist;
+                    let next = state.advance_queue().or_else(|| {
                         if radio {
                             state.related.pop_front()
                         } else {
                             None
                         }
                     });
-                    (next, state.track.id.clone())
+                    (next, state.track.id.clone(), radio)
                 };
                 let tracks = if let Some(next) = queued {
                     vec![next]
@@ -982,9 +1134,13 @@ impl Youtube {
         }
         let from_search = op == "play" && tracks.len() > 1;
         let (_, generation) = self.halt(false).await;
-        if op != "next" {
+        if !matches!(op, "next" | "queue_play") {
             let mut state = self.state.lock().unwrap();
             if state.generation == generation {
+                state.played.clear();
+                state.playlist = false;
+                state.repeat_all = false;
+                state.queue.clear();
                 state.related.clear();
             }
         }
@@ -1123,6 +1279,10 @@ impl Youtube {
             {
                 let mut state = self.state.lock().unwrap();
                 if state.generation == generation {
+                    state.queue.clear();
+                    state.played.clear();
+                    state.playlist = false;
+                    state.repeat_all = false;
                     state.related.clear();
                 }
             }
@@ -1174,6 +1334,28 @@ impl Youtube {
             }
             candidates
         };
+        if op == "related" && args["play"] == true {
+            let mut iter = items.into_iter();
+            let first = iter.next().ok_or("Подходящих видео YouTube нет")?;
+            let rest: VecDeque<Track> = iter.collect();
+            let (_, generation) = self.halt(false).await;
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.generation == generation {
+                    state.personal = false;
+                    state.proposal = None;
+                    state.played.clear();
+                    state.queue.clear();
+                    state.playlist = false;
+                    state.repeat_all = false;
+                    state.related = rest;
+                }
+            }
+            let started = self.launch(generation, vec![first], 0.0, None, false, false);
+            drop(lock);
+            let track = started.await.map_err(|_| "Воспроизведение отменено")??;
+            return Ok(json!({"track": track}));
+        }
         let Some(first) = items.first() else {
             return Err("Подходящих видео YouTube нет".into());
         };
@@ -1211,10 +1393,11 @@ impl Youtube {
                 let radio = self.radio().await;
                 Ok(self.state.lock().unwrap().snapshot(radio))
             }
-            "play" | "play_id" | "next" | "resume_saved" => self.launch_query(op, args).await,
+            "play" | "play_id" | "queue_play" | "next" | "resume_saved" => self.launch_query(op, args).await,
             "library" => self.load_library(args["refresh"] == true).await,
             "playlist_items" => {
-                let id = text(&args["id"]).trim().to_string();
+                let raw_id = text(&args["id"]);
+                let id = normalize_playlist_id(&raw_id).unwrap_or_else(|| raw_id.trim().to_string());
                 let tracks = self
                     .load_playlist_items(&id, args["refresh"] == true)
                     .await?;
@@ -1224,12 +1407,16 @@ impl Youtube {
             "play_playlist" => self.play_playlist_op(args).await,
             "enqueue" => {
                 let _lock = self.request.lock().await;
-                let mut track = self
-                    .search(&text(&args["query"]), false)
-                    .await?
-                    .into_iter()
-                    .next()
-                    .ok_or("YouTube ничего не нашёл")?;
+                let id = text(&args["id"]);
+                let mut track = if valid_id(&id) {
+                    Track { id, ..Default::default() }
+                } else {
+                    self.search(&text(&args["query"]), false)
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or("YouTube ничего не нашёл")?
+                };
                 let hint_title = text(&args["title"]).trim().to_string();
                 let hint_author = text(&args["author"]).trim().to_string();
                 if needs_title(&track) && !hint_title.is_empty() && hint_title != track.id {
@@ -1271,10 +1458,10 @@ impl Youtube {
             "like" => self.like_op(args).await,
             "dislike" => self.dislike_op(args).await,
             "search" => self.search_op(args).await,
-            "unqueue" => {
-                if let Some(index) = args["index"].as_u64().and_then(|v| usize::try_from(v).ok()) {
-                    self.state.lock().unwrap().queue.remove(index);
-                }
+            "unqueue" | "queue_move" => {
+                let _lock = self.request.lock().await;
+                let radio = self.radio().await;
+                self.state.lock().unwrap().edit_queue(op, args, radio)?;
                 Ok(Value::Null)
             }
             "stop" | "pause" => Ok(self.halt(op == "pause").await.0.into()),
@@ -1289,7 +1476,7 @@ impl Youtube {
             }
             "repeat" => {
                 let mut state = self.state.lock().unwrap();
-                state.repeat = args["on"].as_bool().unwrap_or(!state.repeat);
+                state.set_repeat(args);
                 self.wake.notify_one();
                 Ok(state.repeat.into())
             }
@@ -1438,26 +1625,25 @@ impl Youtube {
     }
 
     async fn load_playlist_items(&self, id: &str, refresh: bool) -> Result<Vec<Track>, String> {
-        if !valid_playlist_id(id) {
-            return Err("Неверный ID плейлиста YouTube".into());
-        }
+        let id = normalize_playlist_id(id)
+            .ok_or("Неверный ID плейлиста YouTube")?;
         if !refresh {
             let cache = self.library_cache.lock().await;
-            if let Some((at, tracks)) = cache.items.get(id)
+            if let Some((at, tracks)) = cache.items.get(&id)
                 && at.elapsed() < LIBRARY_CACHE_TTL
             {
                 return Ok(tracks.clone());
             }
         }
         let headers = self.auth_headers().await.unwrap_or_default();
-        let tracks = self.remote.playlist_tracks(id, headers, 100).await?;
+        let tracks = self.remote.playlist_tracks(&id, headers, 100).await?;
         let mut cache = self.library_cache.lock().await;
         if cache.items.len() >= 24 {
             cache.items.clear();
         }
         cache
             .items
-            .insert(id.to_string(), (Instant::now(), tracks.clone()));
+            .insert(id, (Instant::now(), tracks.clone()));
         Ok(tracks)
     }
 
@@ -1507,13 +1693,9 @@ impl Youtube {
         let shuffle = args["shuffle"] == true;
         let queue = args["queue"] == true;
 
-        let id = if !raw_id.is_empty() {
-            raw_id
-        } else if let Some(parsed) = playlist_id_from_url(&raw_query) {
-            parsed
-        } else {
-            String::new()
-        };
+        let id = normalize_playlist_id(&raw_id)
+            .or_else(|| normalize_playlist_id(&raw_query))
+            .unwrap_or_default();
 
         if !id.is_empty() {
             let tracks = self.load_playlist_items(&id, false).await?;
@@ -1614,13 +1796,14 @@ impl Youtube {
         if tracks.is_empty() {
             return Err("В списке нет доступных треков".into());
         }
+        let mut played = VecDeque::new();
         if shuffle {
             shuffle_tracks(&mut tracks);
         } else if start_index > 0 {
             if start_index >= tracks.len() {
                 return Err("Трек не найден в списке".into());
             }
-            tracks.drain(..start_index);
+            played.extend(tracks.drain(..start_index));
         }
         tracks.truncate(100);
         if enqueue_only {
@@ -1644,6 +1827,8 @@ impl Youtube {
             if state.generation == generation {
                 state.personal = false;
                 state.related.clear();
+                state.playlist = true;
+                state.played = played;
                 state.queue = tracks.into();
             }
         }
@@ -1995,6 +2180,105 @@ fn describe(track: &Track) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mix_topup_preserves_manual_edits_excludes_duplicates_and_caps_the_queue() {
+        let t = |i: usize| Track { id: i.to_string(), ..Default::default() };
+        let mut s = State { track: t(0), ..State::default() };
+        s.queue.push_back(t(1));
+        let mut seen = HashSet::new();
+        assert_eq!(s.append_related((0..20).map(t).collect(), &mut seen), 18);
+        s.related.pop_front();
+        s.related.swap(0, 1);
+        assert_eq!(s.append_related((0..75).map(t).collect(), &mut seen), 32);
+        assert_eq!(s.related.len() + s.queue.len(), 50);
+        assert_eq!(s.related[0].id, "4");
+        assert!(!s.related.iter().any(|t| t.id == "2"));
+    }
+
+    #[test]
+    fn cycling_repeat_keeps_radio_and_plays_the_displayed_order() {
+        let t = |id: &str| Track { id: id.into(), ..Default::default() };
+        let mut s = State { track: t("a"), ..State::default() };
+        s.related.extend([t("b"), t("c")]);
+        s.set_repeat(&json!({"mode":"all"}));
+        s.set_repeat(&json!({"mode":"one"}));
+        assert_eq!(s.repeat_mode(), "one");
+        s.set_repeat(&json!({"mode":"off"}));
+        assert!(!s.playlist && !s.repeat_all && !s.repeat);
+        assert!(s.queue.is_empty());
+        assert_eq!(s.snapshot(true)["next"][0]["ID"], "b");
+        s.set_repeat(&json!({"mode":"all"}));
+        for id in ["b", "c", "a", "b"] {
+            s.track = s.advance_queue().unwrap();
+            assert_eq!(s.track.id, id);
+        }
+        s.set_repeat(&json!({"mode":"off"}));
+        assert_eq!(s.advance_queue().unwrap().id, "c");
+        assert!(s.advance_queue().is_none());
+        assert!(!s.playlist);
+    }
+
+    #[test]
+    fn playlist_wraps_only_in_repeat_all_and_returns_fifty_rows() {
+        let mut s = State { playlist: true, ..State::default() };
+        let track = |id: usize| Track { id: id.to_string(), ..Default::default() };
+        s.track = track(0);
+        s.queue.extend((1..=53).map(track));
+        assert_eq!(s.snapshot(true)["next"].as_array().unwrap().len(), 50);
+        for id in 1..=53 {
+            s.track = s.advance_queue().unwrap();
+            assert_eq!(s.track.id, id.to_string());
+        }
+        assert!(s.advance_queue().is_none());
+        s.repeat_all = true;
+        assert_eq!(s.advance_queue().unwrap().id, "0");
+        assert_eq!(s.queue.len(), 53);
+        assert!(s.played.is_empty());
+    }
+
+    #[test]
+    fn queue_edits_validate_both_ids_and_preserve_order() {
+        let mut s = State::default();
+        let track = |id: &str| Track { id: id.into(), ..Default::default() };
+        s.queue.extend([track("a"), track("b")]);
+        s.related.extend([track("c"), track("d")]);
+        let args = json!({"index":3,"expected":"d","to":2,"target":"c"});
+        assert!(s.edit_queue("queue_move", &args, false).is_err());
+        s.edit_queue("queue_move", &args, true).unwrap();
+        assert!(s.edit_queue("queue_move", &args, true).is_err());
+        assert_eq!(s.related[0].id, "d");
+        s.edit_queue("queue_move", &json!({"index":0,"expected":"a","to":3,"target":"c"}), true).unwrap();
+        assert_eq!(s.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["b","d","c","a"]);
+        assert!(s.edit_queue("unqueue", &json!({"index":0,"expected":"a"}), true).is_err());
+        assert_eq!(s.edit_queue("queue_play", &json!({"index":1,"expected":"d"}), true).unwrap().id, "d");
+        assert_eq!(s.queue.len(), 3);
+    }
+
+    #[tokio::test]
+    #[ignore = "live YouTube music recommendations"]
+    async fn public_music_queue() {
+        let id = std::env::var("YOUTUBE_TEST_TRACK").unwrap_or_else(|_| "dQw4w9WgXcQ".into());
+        assert!(valid_id(&id));
+        let host = Host::new(
+            Arc::new(|_, _| Box::pin(async { Ok(json!({})) })),
+            std::env::temp_dir().join(format!("jarvis-yt-mix-{}", std::process::id())),
+        );
+        let yt = Youtube::new(host);
+        {
+            let mut s = yt.state.lock().unwrap();
+            s.phase = Phase::Playing;
+            s.track = Track::from_id(id.clone());
+        }
+        yt.fill_related(0, id.clone()).await;
+        let s = yt.state.lock().unwrap();
+        let unique: HashSet<_> = s.related.iter().map(|t| t.id.as_str()).collect();
+        eprintln!("Mix returned {} unique tracks", unique.len());
+        assert!((1..=50).contains(&unique.len()));
+        assert_eq!(unique.len(), s.related.len());
+        assert!(!unique.contains(id.as_str()));
+        assert!(s.related.iter().all(|t| !t.title.to_lowercase().contains("#shorts")));
+    }
+
     #[tokio::test]
     #[ignore = "live YouTube probe"]
     async fn public_audio() {
@@ -2120,6 +2404,8 @@ mod tests {
                 ready: Instant::now(),
                 itag: 251,
                 bitrate: 160_000,
+                loudness_db: None,
+                available_summary: String::new(),
             });
             st.related.push_back(Track {
                 id: "jNQXAC9IVRw".into(),
@@ -2359,4 +2645,58 @@ mod tests {
         }
         assert!(yt.state.lock().unwrap().related.is_empty());
     }
+
+    #[test]
+    fn retries_403_via_tvhtml5_without_infinite_loop() {
+        // Byte-0 403 on ANDROID_VR must switch to TVHTML5 immediately.
+        assert_eq!(
+            should_retry_playback(false, false, false, 0, "ANDROID_VR", "YouTube не отдал звук (403 Forbidden)"),
+            (true, true)
+        );
+        // Byte-0 403 on TVHTML5 retries at most once (invalidating player cache), then stops.
+        assert_eq!(
+            should_retry_playback(false, false, true, 0, "TVHTML5", "YouTube не отдал звук (403 Forbidden)"),
+            (true, true)
+        );
+        assert_eq!(
+            should_retry_playback(false, false, true, 1, "TVHTML5", "YouTube не отдал звук (403 Forbidden)"),
+            (false, false)
+        );
+        // Mid-stream 403 resumes up to retries < 3 and switches ANDROID_VR -> TVHTML5.
+        assert_eq!(
+            should_retry_playback(true, false, false, 0, "ANDROID_VR", "403 Forbidden"),
+            (true, true)
+        );
+        assert_eq!(
+            should_retry_playback(true, false, true, 3, "TVHTML5", "403 Forbidden"),
+            (false, false)
+        );
+    }
+}
+
+fn should_retry_playback(
+    sent: bool,
+    reused_stream: bool,
+    force_tv: bool,
+    retries: u8,
+    client: &str,
+    err: &str,
+) -> (bool, bool) {
+    let is_403 = err.contains("(403") || err.contains("403 Forbidden");
+    let transient = is_403 || err.contains("оборвалось");
+    if retries >= 3 || !transient {
+        return (false, false);
+    }
+    if sent || reused_stream {
+        return (true, force_tv || client == "ANDROID_VR");
+    }
+    if is_403 {
+        if client == "ANDROID_VR" && !force_tv {
+            return (true, true);
+        }
+        if client == "TVHTML5" && retries == 0 {
+            return (true, true);
+        }
+    }
+    (false, false)
 }

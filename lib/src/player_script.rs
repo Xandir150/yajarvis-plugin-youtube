@@ -15,7 +15,8 @@ use std::{
 
 const EJS: &str = include_str!("ejs.js");
 const WEB_AGENT: &str = super::remote::WEB_AGENT;
-const MAX_PARSE_HEAP: usize = 36 << 20;
+const PARSE_HEAP: usize = 36 << 20;
+const LARGE_PARSE_HEAP: usize = 48 << 20;
 const MAX_SOLVER_HEAP: usize = 16 << 20;
 const MAX_CACHE_BYTES: usize = 2 << 20;
 const MAX_CACHE_UNPACKED: usize = 6 << 20;
@@ -71,7 +72,7 @@ impl Prepared {
         // Run the heavy meriyah AST parser in a temporary Runtime and drop it immediately
         // so EJS (~15 MB) never stays resident in the solver Context.
         let runtime = Runtime::new().map_err(|_| "Не запустить движок плеера YouTube")?;
-        runtime.set_memory_limit(MAX_PARSE_HEAP);
+        runtime.set_memory_limit(parse_heap(&cuts));
         runtime.set_max_stack_size(6 << 20);
         let deadline = Arc::new(Mutex::new(Instant::now() + JS_TIMEOUT));
         let cutoff = deadline.clone();
@@ -110,7 +111,7 @@ impl Prepared {
                             break;
                         }
                         if part == cuts.len() - 1 || end - start > 256 << 10 {
-                            return Err("Неизвестный синтаксис плеера".to_string());
+                            return Err(format!("Не разобрать фрагмент плеера {start}..{end}"));
                         }
                         part = (part + 8).min(cuts.len() - 1);
                     }
@@ -204,11 +205,18 @@ struct ScriptCache {
     current: Option<(Instant, Instant, String, Arc<Prepared>)>,
     failed: Option<(Instant, String)>,
     inflight: Option<tokio::sync::watch::Receiver<Option<Result<Arc<Prepared>, String>>>>,
+    bg_refresh: bool,
 }
 struct ClearInflight<'a>(&'a Arc<Mutex<ScriptCache>>);
 impl Drop for ClearInflight<'_> {
     fn drop(&mut self) {
         self.0.lock().unwrap().inflight = None;
+    }
+}
+struct ClearBgRefresh<'a>(&'a Arc<Mutex<ScriptCache>>);
+impl Drop for ClearBgRefresh<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().bg_refresh = false;
     }
 }
 enum ScriptLoad {
@@ -466,24 +474,84 @@ impl Scripts {
             .clone()
             .unwrap()
     }
+    fn spawn_bg_refresh(&self, client: Client) {
+        let cache_path = {
+            let mut state = self.0.lock().unwrap();
+            if state.bg_refresh {
+                return;
+            }
+            state.bg_refresh = true;
+            state.cache_path.clone()
+        };
+        let shared = self.0.clone();
+        tokio::spawn(async move {
+            let _guard = ClearBgRefresh(&shared);
+            match load_script(&client, &shared, cache_path, true).await {
+                Ok(ScriptLoad::Compiled(id, prepared)) => {
+                    let mut state = shared.lock().unwrap();
+                    let now = Instant::now();
+                    state.current = Some((now, now, id, prepared));
+                    state.failed = None;
+                }
+                Ok(ScriptLoad::Reused(_)) => {
+                    shared.lock().unwrap().failed = None;
+                }
+                Err((_, msg)) => {
+                    log::debug!("YouTube: фоновая проверка плеера не удалась: {msg}");
+                }
+            }
+        });
+    }
     pub fn warm_background(&self, client: Client) {
-        let mut state = self.0.lock().unwrap();
-        if state
-            .current
-            .as_ref()
-            .is_some_and(|(at, _, _, _)| at.elapsed() < Duration::from_secs(1800))
-            || state
+        let disk_path = {
+            let mut state = self.0.lock().unwrap();
+            if state
+                .current
+                .as_ref()
+                .is_some_and(|(at, _, _, _)| at.elapsed() < Duration::from_secs(1800))
+            {
+                state.cache_path.clone()
+            } else if state
                 .failed
                 .as_ref()
                 .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(120))
-            || state.inflight.is_some()
+            {
+                return;
+            } else if let Some(path) = state.cache_path.as_deref().filter(|p| {
+                fs::metadata(p)
+                    .ok()
+                    .is_some_and(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_CACHE_BYTES as u64)
+            }) {
+                let path = path.to_path_buf();
+                let scripts = self.clone();
+                tokio::spawn(async move {
+                    let client_fast = client.clone();
+                    let path_fast = Some(path.clone());
+                    let _ = scripts
+                        .load_or_wait(move |shared| async move {
+                            load_script(&client_fast, &shared, path_fast, false).await
+                        })
+                        .await;
+                    if !disk_cache_fresh(&path) {
+                        scripts.spawn_bg_refresh(client);
+                    }
+                });
+                return;
+            } else {
+                let cache_path = state.cache_path.clone();
+                if state.inflight.is_none() {
+                    let _ = self.spawn_load(&mut state, move |shared| async move {
+                        load_script(&client, &shared, cache_path, true).await
+                    });
+                }
+                return;
+            }
+        };
+        if let Some(path) = disk_path
+            && !disk_cache_fresh(&path)
         {
-            return;
+            self.spawn_bg_refresh(client);
         }
-        let cache_path = state.cache_path.clone();
-        let _ = self.spawn_load(&mut state, move |shared| async move {
-            load_script(&client, &shared, cache_path, true).await
-        });
     }
     pub async fn get(&self, client: &Client) -> Result<Arc<Prepared>, String> {
         let (client, cache_path) = {
@@ -502,12 +570,7 @@ impl Scripts {
         if let Some(path) = check_path
             && !disk_cache_fresh(&path)
         {
-            let mut state = scripts.0.lock().unwrap();
-            if state.inflight.is_none() {
-                let _ = scripts.spawn_load(&mut state, move |shared| async move {
-                    load_script(&refresh_client, &shared, Some(path), true).await
-                });
-            }
+            scripts.spawn_bg_refresh(refresh_client);
         }
         Ok(prepared)
     }
@@ -567,7 +630,6 @@ async fn load_script(
             }
             return Ok(ScriptLoad::Reused(prepared.clone()));
         }
-        state.current.take();
     }
     // Check if disk cache already holds this exact player ID (e.g. after reboot or idle eviction).
     if let Some(path) = cache_path.as_deref()
@@ -669,6 +731,18 @@ async fn fetch(client: &Client, url: &str, agent: &str, limit: usize) -> Result<
 
 fn word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
+}
+
+// A single minified function can exceed 120 KiB. Its AST must fit in one
+// parse. Keep the smaller temporary heap limit for ordinary scripts and leave
+// the resident runtime unchanged.
+fn parse_heap(cuts: &[usize]) -> usize {
+    let starts = std::iter::once(0).chain(cuts.iter().copied());
+    if starts.zip(cuts).any(|(start, &end)| end - start > 64 * 1024) {
+        LARGE_PARSE_HEAP
+    } else {
+        PARSE_HEAP
+    }
 }
 
 // Limit the temporary syntax tree on low-memory speakers. A single statement
@@ -814,6 +888,13 @@ mod tests {
     }).call(this);"#;
 
     #[test]
+    fn large_function_gets_extra_parse_space_only_when_needed() {
+        assert_eq!(parse_heap(&[127_542]), LARGE_PARSE_HEAP);
+        assert_eq!(parse_heap(&[100, 127_642, 127_650]), LARGE_PARSE_HEAP);
+        assert_eq!(parse_heap(&[32_000, 64_000, 96_000, 128_000]), PARSE_HEAP);
+    }
+
+    #[test]
     fn large_statements_limit_parser_batches_without_splitting_them() {
         let cuts = [900, 2000, 32000, 38000, 110000, 110010];
         assert_eq!(batch_end(&cuts, 0, 0), 2);
@@ -925,6 +1006,49 @@ mod tests {
         assert!(!scripts.cached());
         assert!(!scripts.has_warm_cache());
         assert!(!cache_file.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bg_refresh_does_not_block_foreground_or_clear_current() {
+        let dir = std::env::temp_dir().join(format!("jarvis-yt-bg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache_file = dir.join("player-cache.json");
+
+        let (ts, chunks) = Prepared::extract_chunks(FIXTURE.to_owned()).unwrap();
+        write_disk_cache(
+            &cache_file,
+            &CachedPlayer {
+                id: "abcd1234".into(),
+                timestamp: ts,
+                chunks,
+            },
+        );
+
+        let scripts = Scripts::with_cache(cache_file);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let loaded = scripts.get(&client).await.unwrap();
+        assert_eq!(loaded.timestamp, 12345);
+        assert!(scripts.cached());
+
+        // Simulate an active background refresh and ensure foreground `get` returns immediately.
+        scripts.0.lock().unwrap().bg_refresh = true;
+        assert!(scripts.0.lock().unwrap().inflight.is_none());
+        let again = scripts.get(&client).await.unwrap();
+        assert_eq!(again.timestamp, 12345);
+
+        // Starting a real background refresh that fails offline must keep `current` alive and `failed` empty.
+        scripts.0.lock().unwrap().bg_refresh = false;
+        scripts.spawn_bg_refresh(client);
+        for _ in 0..50 {
+            if !scripts.0.lock().unwrap().bg_refresh {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(scripts.cached());
+        assert!(scripts.0.lock().unwrap().failed.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
