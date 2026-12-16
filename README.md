@@ -1,6 +1,6 @@
 # YouTube
 
-**Официальный плагин [YaJarvis](https://github.com/newfpv/YaJarvis)** · Rust · v1.1.13
+**Официальный плагин [YaJarvis](https://github.com/newfpv/YaJarvis)** · Rust · v1.1.14
 
 Поиск и воспроизведение, очередь, история, лайки и плейлисты. Вход в свой аккаунт.
 

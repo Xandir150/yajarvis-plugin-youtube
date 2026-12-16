@@ -15,6 +15,7 @@ pub const WEB_VERSION: &str = "2.20261112.01.00";
 pub const TV_AGENT: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
 const TV_VERSION: &str = "4.20240101";
 const TV_BROWSE_VERSION: &str = "7.20260114.12.00";
+const WEB_REMIX_VERSION: &str = "1.20260114.01.00";
 const VR_VERSION: &str = "1.65.10";
 const VR_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 
@@ -313,20 +314,52 @@ impl Remote {
     pub async fn evict_idle(&self, idle: Duration) {
         self.scripts.evict_if_idle(idle).await;
     }
-    pub async fn search(&self, query: &str, mut headers: HeaderMap) -> Result<Vec<Track>, String> {
-        strip_bearer(&mut headers);
+    pub async fn search(&self, query: &str, headers: HeaderMap) -> Result<Vec<Track>, String> {
+        let bearer = has_bearer(&headers);
+        let web_headers = if bearer { HeaderMap::new() } else { headers.clone() };
         let mut body = json!({"context":{"client":web()},"query":query});
         let client = self.host.client().await?;
         for filter in [false, true] {
             if filter {
                 body["params"] = "EgIQAQ==".into();
             }
-            let data = post(&client, "search", WEB_AGENT, &body, headers.clone()).await?;
+            let data = post(&client, "search", WEB_AGENT, &body, web_headers.clone()).await?;
             self.note_visitor(&data);
             let section = &data["contents"]["twoColumnSearchResultsRenderer"]["primaryContents"]["sectionListRenderer"]
                 ["contents"];
             let mut result = vec![];
             organic(section, &mut result, &mut HashSet::new(), 0);
+            if !result.is_empty() {
+                promote_studio_audio(query, &mut result);
+                return Ok(result);
+            }
+        }
+        if bearer
+            && let Ok(data) = self.post_client("search", json!({"query": query}), headers).await
+        {
+            self.note_visitor(&data);
+            let mut result = vec![];
+            organic(&data["contents"], &mut result, &mut HashSet::new(), 0);
+            if !result.is_empty() {
+                promote_studio_audio(query, &mut result);
+                return Ok(result);
+            }
+        }
+        let ytm_body = json!({"context":{"client":web_remix()},"query":query});
+        if let Ok(data) = post_music(&client, "search", &ytm_body, web_headers).await {
+            let mut result = vec![];
+            organic(&data["contents"], &mut result, &mut HashSet::new(), 0);
+            if !result.is_empty() {
+                promote_studio_audio(query, &mut result);
+                return Ok(result);
+            }
+        }
+        let visitor = self.cached_visitor().unwrap_or_default();
+        let vr_body = json!({"context":{"client":vr_client(&visitor)},"query":query});
+        if let Ok(data) = post(&client, "search", VR_AGENT, &vr_body, HeaderMap::new()).await {
+            self.note_visitor(&data);
+            let mut result = vec![];
+            organic(&data["contents"], &mut result, &mut HashSet::new(), 0);
             if !result.is_empty() {
                 promote_studio_audio(query, &mut result);
                 return Ok(result);
@@ -339,20 +372,60 @@ impl Remote {
         &self,
         query: &str,
         filter: &SearchFilter,
-        mut headers: HeaderMap,
+        headers: HeaderMap,
     ) -> Result<Vec<SearchItem>, String> {
-        strip_bearer(&mut headers);
+        let bearer = has_bearer(&headers);
+        let web_headers = if bearer { HeaderMap::new() } else { headers.clone() };
+        let params = encode_search_params(filter);
         let mut body = json!({"context":{"client":web()},"query":query});
-        if let Some(params) = encode_search_params(filter) {
-            body["params"] = params.into();
+        if let Some(ref p) = params {
+            body["params"] = p.clone().into();
         }
         let client = self.host.client().await?;
-        let data = post(&client, "search", WEB_AGENT, &body, headers).await?;
+        let data = post(&client, "search", WEB_AGENT, &body, web_headers.clone()).await?;
         self.note_visitor(&data);
         let section = &data["contents"]["twoColumnSearchResultsRenderer"]["primaryContents"]
             ["sectionListRenderer"]["contents"];
         let mut items = Vec::new();
         parse_search_items(section, &filter.kind, &mut items, &mut HashSet::new(), 0);
+        if !items.is_empty() {
+            return Ok(items);
+        }
+        if bearer {
+            for use_params in [true, false] {
+                if !use_params && params.is_none() {
+                    continue;
+                }
+                let mut tv_body = json!({"query": query});
+                if use_params && let Some(ref p) = params {
+                    tv_body["params"] = p.clone().into();
+                }
+                if let Ok(tv_data) = self.post_client("search", tv_body, headers.clone()).await {
+                    self.note_visitor(&tv_data);
+                    parse_search_items(&tv_data["contents"], &filter.kind, &mut items, &mut HashSet::new(), 0);
+                    if !items.is_empty() {
+                        return Ok(items);
+                    }
+                }
+            }
+        }
+        if !filter.live {
+            let ytm_body = json!({"context":{"client":web_remix()},"query":query});
+            if let Ok(ytm_data) = post_music(&client, "search", &ytm_body, web_headers).await {
+                parse_search_items(&ytm_data["contents"], &filter.kind, &mut items, &mut HashSet::new(), 0);
+                if !items.is_empty() {
+                    return Ok(items);
+                }
+            }
+            if filter.kind != "playlist" {
+                let visitor = self.cached_visitor().unwrap_or_default();
+                let vr_body = json!({"context":{"client":vr_client(&visitor)},"query":query});
+                if let Ok(vr_data) = post(&client, "search", VR_AGENT, &vr_body, HeaderMap::new()).await {
+                    self.note_visitor(&vr_data);
+                    parse_search_items(&vr_data["contents"], &filter.kind, &mut items, &mut HashSet::new(), 0);
+                }
+            }
+        }
         Ok(items)
     }
 
@@ -848,20 +921,20 @@ impl Remote {
         self.note_visitor(&fallback);
         Ok(parse_related_response(&fallback, id))
     }
+    fn cached_visitor(&self) -> Option<String> {
+        self.visitor
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(3600))
+            .map(|(_, v)| v.clone())
+    }
     async fn visitor(&self) -> String {
-        let current = || {
-            self.visitor
-                .lock()
-                .unwrap()
-                .as_ref()
-                .filter(|(at, _)| at.elapsed() < Duration::from_secs(3600))
-                .map(|(_, v)| v.clone())
-        };
-        if let Some(value) = current() {
+        if let Some(value) = self.cached_visitor() {
             return value;
         }
         let _ = self.search("музыка", HeaderMap::new()).await;
-        current().unwrap_or_default()
+        self.cached_visitor().unwrap_or_default()
     }
     fn note_visitor(&self, value: &Value) {
         if let Some(visitor) = value["responseContext"]["visitorData"]
@@ -894,9 +967,6 @@ impl Remote {
         }
         let tv=async{
             let prepared=self.scripts.get(&client).await?;
-            let mut context=json!({"clientName":"TVHTML5","clientVersion":TV_VERSION,"deviceMake":"Samsung","deviceModel":"UKS9800",
-                "userAgent":TV_AGENT,"osName":"Tizen","osVersion":"2.4.0","hl":"ru","gl":"RU"});
-            if !visitor.is_empty(){context["visitorData"]=visitor.clone().into();}
             let mut headers=auth.clone();
             if let Ok(value) = reqwest::header::HeaderValue::from_str(&visitor) && !visitor.is_empty() {
                 headers.insert("X-Goog-Visitor-Id", value);
@@ -904,8 +974,7 @@ impl Remote {
             headers.insert("X-YouTube-Client-Name",reqwest::header::HeaderValue::from_static("7"));
             headers.insert("X-YouTube-Client-Version",reqwest::header::HeaderValue::from_static(TV_VERSION));
             headers.insert("Origin",reqwest::header::HeaderValue::from_static("https://www.youtube.com"));
-            let body=json!({"context":{"client":context},"videoId":id,
-                "playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS","signatureTimestamp":prepared.timestamp}}});
+            let body = tv_player_body(id, &visitor, prepared.timestamp);
             let start=Instant::now();
             let data=post(&client,"player",TV_AGENT,&body,headers).await?;
             formats(&data,id,"TVHTML5",TV_AGENT,Some(&prepared),start+ad_wait(&data)).await
@@ -942,15 +1011,69 @@ impl Remote {
         Ok(())
     }
 }
+fn vr_client(visitor: &str) -> Value {
+    let mut client = json!({
+        "clientName": "ANDROID_VR",
+        "clientVersion": VR_VERSION,
+        "deviceMake": "Oculus",
+        "deviceModel": "Quest 3",
+        "androidSdkVersion": 32,
+        "osName": "Android",
+        "osVersion": "12L",
+        "hl": "ru",
+        "gl": "RU",
+    });
+    if !visitor.is_empty() {
+        client["visitorData"] = visitor.into();
+    }
+    client
+}
+fn vr_player_body(id: &str, visitor: &str) -> Value {
+    json!({
+        "context": {"client": vr_client(visitor)},
+        "videoId": id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    })
+}
+fn tv_player_body(id: &str, visitor: &str, timestamp: u32) -> Value {
+    let mut context = json!({
+        "clientName": "TVHTML5",
+        "clientVersion": TV_VERSION,
+        "deviceMake": "Samsung",
+        "deviceModel": "UKS9800",
+        "userAgent": TV_AGENT,
+        "osName": "Tizen",
+        "osVersion": "2.4.0",
+        "hl": "ru",
+        "gl": "RU",
+    });
+    if !visitor.is_empty() {
+        context["visitorData"] = visitor.into();
+    }
+    json!({
+        "context": {"client": context},
+        "videoId": id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "playbackContext": {
+            "contentPlaybackContext": {
+                "html5Preference": "HTML5_PREF_WANTS",
+                "signatureTimestamp": timestamp,
+            }
+        },
+    })
+}
 async fn vr(client: &Client, id: &str, visitor: &str) -> Result<(Track, Stream), String> {
-    let body = json!({"context":{"client":{"clientName":"ANDROID_VR","clientVersion":VR_VERSION,"deviceMake":"Oculus",
-        "deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","visitorData":visitor,"hl":"ru","gl":"RU"}},
-        "videoId":id});
+    let body = vr_player_body(id, visitor);
     let data = post(client, "player", VR_AGENT, &body, HeaderMap::new()).await?;
     formats(&data, id, "ANDROID_VR", VR_AGENT, None, Instant::now()).await
 }
 fn web() -> Value {
     json!({"clientName":"WEB","clientVersion":WEB_VERSION,"hl":"ru","gl":"RU"})
+}
+fn web_remix() -> Value {
+    json!({"clientName":"WEB_REMIX","clientVersion":WEB_REMIX_VERSION,"hl":"ru","gl":"RU"})
 }
 fn has_bearer(headers: &HeaderMap) -> bool {
     headers
@@ -984,6 +1107,26 @@ async fn post(
             "https://www.youtube.com/youtubei/v1/{path}?prettyPrint=false"
         ))
         .header("User-Agent", agent)
+        .headers(headers)
+        .json(body)
+        .send()
+        .await
+        .map_err(|_| "Нет соединения с YouTube")?;
+    response_json(response).await
+}
+async fn post_music(
+    client: &Client,
+    path: &str,
+    body: &Value,
+    mut headers: HeaderMap,
+) -> Result<Value, String> {
+    strip_bearer(&mut headers);
+    let response = client
+        .post(format!(
+            "https://music.youtube.com/youtubei/v1/{path}?prettyPrint=false"
+        ))
+        .header("User-Agent", WEB_AGENT)
+        .header("Origin", "https://music.youtube.com")
         .headers(headers)
         .json(body)
         .send()
@@ -1056,6 +1199,7 @@ fn collect_thumb_candidates(value: &Value, out: &mut Vec<(String, i64)>, depth: 
                 "thumbnail",
                 "thumbnails",
                 "thumbnailRenderer",
+                "musicThumbnailRenderer",
                 "playlistVideoThumbnailRenderer",
                 "playlistCustomThumbnailRenderer",
                 "header",
@@ -1286,6 +1430,199 @@ pub(crate) fn parse_related_response(data: &Value, seed_id: &str) -> Vec<Track> 
     }
 }
 
+fn parse_ytm_meta_runs(v: &Value) -> (String, String, String) {
+    let mut text = String::new();
+    if let Some(runs) = v["runs"].as_array() {
+        for r in runs {
+            if let Some(s) = r["text"].as_str() {
+                text.push_str(s);
+            }
+        }
+    } else if let Some(s) = v.as_str().or_else(|| v["simpleText"].as_str()) {
+        text.push_str(s);
+    }
+    let mut author = String::new();
+    let mut duration = String::new();
+    let mut views = String::new();
+    for raw in text.split('•') {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let lower = part.to_lowercase();
+        if matches!(
+            lower.as_str(),
+            "композиция"
+                | "видео"
+                | "песня"
+                | "сингл"
+                | "альбом"
+                | "эпизод"
+                | "подкаст"
+                | "плейлист"
+                | "исполнитель"
+                | "song"
+                | "video"
+                | "single"
+                | "album"
+                | "episode"
+                | "podcast"
+                | "playlist"
+                | "artist"
+        ) {
+            continue;
+        }
+        let is_dur = {
+            let mut segs = part.split(':');
+            let a = segs.next();
+            let b = segs.next();
+            let c = segs.next();
+            segs.next().is_none()
+                && a.is_some_and(|s| !s.is_empty() && s.bytes().all(|ch| ch.is_ascii_digit()))
+                && b.is_some_and(|s| s.len() == 2 && s.bytes().all(|ch| ch.is_ascii_digit()))
+                && c.is_none_or(|s| s.len() == 2 && s.bytes().all(|ch| ch.is_ascii_digit()))
+        };
+        if is_dur {
+            if duration.is_empty() {
+                duration = part.to_string();
+            }
+            continue;
+        }
+        if ["просмотр", "прослуш", "view", "play"]
+            .iter()
+            .any(|k| lower.contains(k))
+        {
+            if views.is_empty() {
+                views = part.to_string();
+            }
+            continue;
+        }
+        if lower.contains("слушател")
+            || lower.contains("listener")
+            || (part.len() == 4 && part.bytes().all(|ch| ch.is_ascii_digit()))
+        {
+            continue;
+        }
+        if author.is_empty() {
+            author = part.to_string();
+        }
+    }
+    (author, duration, views)
+}
+
+fn ytm_card_item(item: &Value) -> Option<SearchItem> {
+    if shorts_metadata(item, 0) {
+        return None;
+    }
+    let id = item["title"]["runs"][0]["navigationEndpoint"]["watchEndpoint"]["videoId"]
+        .as_str()
+        .or_else(|| item["onTap"]["watchEndpoint"]["videoId"].as_str())
+        .or_else(|| find(item, "watchEndpoint", 0).and_then(|node| node["videoId"].as_str()))?;
+    let title = label(&item["title"]);
+    if !valid_id(id) || title.is_empty() {
+        return None;
+    }
+    let (author, duration, views) = parse_ytm_meta_runs(&item["subtitle"]);
+    if shorts_label(&title, &author) {
+        return None;
+    }
+    let mut thumb = thumb_url(item);
+    if thumb.is_empty() {
+        thumb = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+    }
+    Some(SearchItem {
+        kind: "video".into(),
+        id: id.into(),
+        title,
+        author,
+        duration,
+        views,
+        published: String::new(),
+        count: String::new(),
+        thumb,
+    })
+}
+
+fn ytm_list_item(item: &Value, allow_video: bool, allow_playlist: bool) -> Option<SearchItem> {
+    let cols = item["flexColumns"].as_array()?;
+    let col0_text = &cols.first()?["musicResponsiveListItemFlexColumnRenderer"]["text"];
+    let title = label(col0_text);
+    if title.is_empty() {
+        return None;
+    }
+    let (mut author, mut duration, mut views) = cols
+        .get(1)
+        .map_or_else(Default::default, |c| {
+            parse_ytm_meta_runs(&c["musicResponsiveListItemFlexColumnRenderer"]["text"])
+        });
+    if let Some(col2) = cols.get(2) {
+        let (a2, d2, v2) =
+            parse_ytm_meta_runs(&col2["musicResponsiveListItemFlexColumnRenderer"]["text"]);
+        if author.is_empty() {
+            author = a2;
+        }
+        if duration.is_empty() {
+            duration = d2;
+        }
+        if views.is_empty() {
+            views = v2;
+        }
+    }
+    let video_id = item["playlistItemData"]["videoId"]
+        .as_str()
+        .or_else(|| find(&item["overlay"], "watchEndpoint", 0).and_then(|node| node["videoId"].as_str()))
+        .or_else(|| find(col0_text, "watchEndpoint", 0).and_then(|node| node["videoId"].as_str()));
+    if let Some(id) = video_id.filter(|id| valid_id(id)) {
+        if !allow_video || shorts_metadata(item, 0) || shorts_label(&title, &author) {
+            return None;
+        }
+        let mut thumb = thumb_url(item);
+        if thumb.is_empty() {
+            thumb = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+        }
+        return Some(SearchItem {
+            kind: "video".into(),
+            id: id.into(),
+            title,
+            author,
+            duration,
+            views,
+            published: String::new(),
+            count: String::new(),
+            thumb,
+        });
+    }
+    if allow_playlist {
+        let raw_pl = item["navigationEndpoint"]["browseEndpoint"]["browseId"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("VL"))
+            .or_else(|| {
+                find(item, "watchPlaylistEndpoint", 0).and_then(|node| node["playlistId"].as_str())
+            })
+            .unwrap_or("");
+        let pid = normalize_playlist_id(raw_pl).unwrap_or_default();
+        if !pid.is_empty() && !pid.starts_with("RD") && !pid.starts_with("UC") {
+            return Some(SearchItem {
+                kind: "playlist".into(),
+                id: pid,
+                title,
+                author,
+                duration: String::new(),
+                views: String::new(),
+                published: String::new(),
+                count: String::new(),
+                thumb: thumb_url(item),
+            });
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_age_gated_search(data: &Value) -> bool {
+    find(data, "backgroundPromoRenderer", 0).is_some()
+}
+
 fn organic(value: &Value, out: &mut Vec<Track>, seen: &mut HashSet<String>, depth: u8) {
     organic_limit(value, out, seen, depth, 30);
 }
@@ -1306,6 +1643,33 @@ pub(crate) fn organic_limit(
             }
         }
         Value::Object(_) => {
+            if let Some(card) = value.get("musicCardShelfRenderer") {
+                if let Some(item) = ytm_card_item(card)
+                    && seen.insert(item.id.clone())
+                {
+                    out.push(Track {
+                        id: item.id,
+                        title: item.title,
+                        author: item.author,
+                    });
+                }
+                if let Some(contents) = card.get("contents") {
+                    organic_limit(contents, out, seen, depth + 1, limit);
+                }
+                return;
+            }
+            if let Some(row) = value.get("musicResponsiveListItemRenderer") {
+                if let Some(item) = ytm_list_item(row, true, false)
+                    && seen.insert(item.id.clone())
+                {
+                    out.push(Track {
+                        id: item.id,
+                        title: item.title,
+                        author: item.author,
+                    });
+                }
+                return;
+            }
             for name in [
                 "videoRenderer",
                 "compactVideoRenderer",
@@ -1371,6 +1735,9 @@ pub(crate) fn organic_limit(
                 "playlistVideoListContinuation",
                 "shelfRenderer",
                 "tvShelfRenderer",
+                "musicShelfRenderer",
+                "musicCardShelfRenderer",
+                "tabbedSearchResultsRenderer",
                 "content",
                 "verticalListRenderer",
                 "items",
@@ -1666,7 +2033,31 @@ pub(crate) fn parse_search_items(
             }
         }
         Value::Object(map) => {
-            if let Some(video) = map.get("videoRenderer") {
+            if let Some(card) = map.get("musicCardShelfRenderer") {
+                if allow_video
+                    && let Some(item) = ytm_card_item(card)
+                    && seen.insert(format!("video:{}", item.id))
+                {
+                    out.push(item);
+                }
+                if let Some(contents) = card.get("contents") {
+                    parse_search_items(contents, want_kind, out, seen, depth + 1);
+                }
+                return;
+            }
+            if let Some(row) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(item) = ytm_list_item(row, allow_video, allow_playlist) {
+                    let key = format!("{}:{}", item.kind, item.id);
+                    if seen.insert(key) {
+                        out.push(item);
+                    }
+                }
+                return;
+            }
+            if let Some(video) = map
+                .get("videoRenderer")
+                .or_else(|| map.get("compactVideoRenderer"))
+            {
                 if allow_video && !shorts_metadata(video, 0) {
                     let id = video["videoId"].as_str().unwrap_or("");
                     let title = label(&video["title"]);
@@ -1705,6 +2096,83 @@ pub(crate) fn parse_search_items(
                             count: String::new(),
                             thumb,
                         });
+                    }
+                }
+                return;
+            }
+            if let Some(tile) = map.get("tileRenderer") {
+                if find(tile, "adBadgeViewModel", 0).is_none() {
+                    let ctype = tile["contentType"].as_str().unwrap_or("");
+                    if ctype == "TILE_CONTENT_TYPE_PLAYLIST" {
+                        if allow_playlist {
+                            let raw_id = tile["onSelectCommand"]["watchEndpoint"]["playlistId"]
+                                .as_str()
+                                .or_else(|| {
+                                    tile["onSelectCommand"]["browseEndpoint"]["browseId"].as_str()
+                                })
+                                .unwrap_or("");
+                            let id = normalize_playlist_id(raw_id).unwrap_or_default();
+                            let title =
+                                label(&tile["metadata"]["tileMetadataRenderer"]["title"]);
+                            if !id.is_empty()
+                                && !id.starts_with("RD")
+                                && !title.is_empty()
+                                && seen.insert(format!("playlist:{id}"))
+                            {
+                                let count = find(
+                                    &tile["metadata"]["tileMetadataRenderer"]["lines"][0],
+                                    "lineItemRenderer",
+                                    0,
+                                )
+                                .map(|n| label(&n["text"]))
+                                .unwrap_or_default();
+                                out.push(SearchItem {
+                                    kind: "playlist".into(),
+                                    id,
+                                    title,
+                                    author: String::new(),
+                                    duration: String::new(),
+                                    views: String::new(),
+                                    published: String::new(),
+                                    count,
+                                    thumb: thumb_url(tile),
+                                });
+                            }
+                        }
+                    } else if allow_video
+                        && matches!(ctype, "" | "TILE_CONTENT_TYPE_VIDEO")
+                        && !shorts_metadata(tile, 0)
+                    {
+                        let id = find(tile, "watchEndpoint", 0)
+                            .and_then(|node| node["videoId"].as_str())
+                            .unwrap_or("");
+                        let title = find(tile, "tileMetadataRenderer", 0)
+                            .map(|node| label(&node["title"]))
+                            .unwrap_or_default();
+                        let author = find(tile, "lineItemRenderer", 0)
+                            .map(|node| label(&node["text"]))
+                            .unwrap_or_default();
+                        if valid_id(id)
+                            && !title.is_empty()
+                            && !shorts_label(&title, &author)
+                            && seen.insert(format!("video:{id}"))
+                        {
+                            let mut thumb = thumb_url(tile);
+                            if thumb.is_empty() {
+                                thumb = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+                            }
+                            out.push(SearchItem {
+                                kind: "video".into(),
+                                id: id.into(),
+                                title,
+                                author,
+                                duration: String::new(),
+                                views: String::new(),
+                                published: String::new(),
+                                count: String::new(),
+                                thumb,
+                            });
+                        }
                     }
                 }
                 return;
@@ -1831,6 +2299,9 @@ pub(crate) fn parse_search_items(
                 "itemSectionRenderer",
                 "sectionListRenderer",
                 "shelfRenderer",
+                "musicShelfRenderer",
+                "musicCardShelfRenderer",
+                "tabbedSearchResultsRenderer",
                 "richItemRenderer",
                 "gridRenderer",
                 "horizontalListRenderer",
@@ -2777,5 +3248,163 @@ mod tests {
         ];
         promote_studio_audio("Кино Группа крови", &mut search_list);
         assert_eq!(search_list[0].id, "b");
+    }
+
+    #[test]
+    fn player_bodies_set_age_flags_and_vr_search_parses_compact_videos() {
+        let vr_no_vis = vr_player_body("YUFHZjJ3Lp0", "");
+        assert_eq!(vr_no_vis["contentCheckOk"], true);
+        assert_eq!(vr_no_vis["racyCheckOk"], true);
+        assert!(vr_no_vis["context"]["client"].get("visitorData").is_none());
+
+        let vr_vis = vr_player_body("YUFHZjJ3Lp0", "vis123");
+        assert_eq!(vr_vis["context"]["client"]["visitorData"], "vis123");
+
+        let tv = tv_player_body("YUFHZjJ3Lp0", "vis123", 20800);
+        assert_eq!(tv["contentCheckOk"], true);
+        assert_eq!(tv["racyCheckOk"], true);
+        assert_eq!(tv["context"]["client"]["visitorData"], "vis123");
+        assert_eq!(
+            tv["playbackContext"]["contentPlaybackContext"]["signatureTimestamp"],
+            20800
+        );
+
+        let vr_search_resp = json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [{
+                        "itemSectionRenderer": {
+                            "contents": [{
+                                "compactVideoRenderer": {
+                                    "videoId": "YUFHZjJ3Lp0",
+                                    "title": {"runs": [{"text": "Ida Galich - Частушки"}]},
+                                    "shortBylineText": {"runs": [{"text": "Galich Ida"}]}
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+        let mut tracks = Vec::new();
+        organic(&vr_search_resp["contents"], &mut tracks, &mut HashSet::new(), 0);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "YUFHZjJ3Lp0");
+        assert_eq!(tracks[0].title, "Ida Galich - Частушки");
+        assert_eq!(tracks[0].author, "Galich Ida");
+    }
+
+    #[test]
+    fn parses_ytm_search_and_tv_search_items_and_age_gate() {
+        let ytm = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicCardShelfRenderer": {
+                                                "title": {"runs": [{"text": "Отъеби меня скорей", "navigationEndpoint": {"watchEndpoint": {"videoId": "348oT0TRygA"}}}]},
+                                                "subtitle": {"runs": [{"text": "Композиция • НЕЙРО ЕБАНЬКО • 4:39"}]},
+                                                "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [{"url": "https://yt3.googleusercontent.com/cover1=w120-h120", "width": 120}]}}},
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": {"videoId": "MONe1D1azLg"},
+                                                        "flexColumns": [
+                                                            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Ебанько - отъеби меня скорей"}]}}},
+                                                            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Видео • AS • 283 тыс. просмотров • 2:05"}]}}}
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "itemSectionRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "playlistItemData": {"videoId": "Short123456"},
+                                                            "flexColumns": [
+                                                                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Clip #shorts"}]}}},
+                                                                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Видео • User"}]}}}
+                                                            ]
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "navigationEndpoint": {"browseEndpoint": {"browseId": "VLPL_ytm_mix"}},
+                                                            "flexColumns": [
+                                                                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Хиты Ебанько"}]}}},
+                                                                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Плейлист • Куратор • 120 просмотров"}]}}}
+                                                            ]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let mut tracks = Vec::new();
+        organic(&ytm["contents"], &mut tracks, &mut HashSet::new(), 0);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, "348oT0TRygA");
+        assert_eq!(tracks[0].author, "НЕЙРО ЕБАНЬКО");
+        assert_eq!(tracks[1].id, "MONe1D1azLg");
+        assert_eq!(tracks[1].author, "AS");
+
+        let mut all = Vec::new();
+        parse_search_items(&ytm["contents"], "all", &mut all, &mut HashSet::new(), 0);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].duration, "4:39");
+        assert_eq!(all[0].thumb, "https://yt3.googleusercontent.com/cover1=w120-h120");
+        assert_eq!(all[1].views, "283 тыс. просмотров");
+        assert_eq!(all[1].duration, "2:05");
+        assert_eq!(all[2].kind, "playlist");
+        assert_eq!(all[2].id, "PL_ytm_mix");
+
+        let tv_and_vr = json!({
+            "contents": [
+                {
+                    "tileRenderer": {
+                        "contentType": "TILE_CONTENT_TYPE_VIDEO",
+                        "metadata": {
+                            "tileMetadataRenderer": {
+                                "title": {"simpleText": "TV Track"},
+                                "lines": [{"lineRenderer": {"items": [{"lineItemRenderer": {"text": {"simpleText": "TV Author"}}}]}}]
+                            }
+                        },
+                        "onSelectCommand": {"watchEndpoint": {"videoId": "tvVid123456"}}
+                    }
+                },
+                {
+                    "compactVideoRenderer": {
+                        "videoId": "vrVid123456",
+                        "title": {"runs": [{"text": "VR Track"}]},
+                        "shortBylineText": {"simpleText": "VR Author"},
+                        "lengthText": {"simpleText": "3:10"}
+                    }
+                }
+            ]
+        });
+        let mut tv_items = Vec::new();
+        parse_search_items(&tv_and_vr["contents"], "video", &mut tv_items, &mut HashSet::new(), 0);
+        assert_eq!(tv_items.len(), 2);
+        assert_eq!(tv_items[0].id, "tvVid123456");
+        assert_eq!(tv_items[0].author, "TV Author");
+        assert_eq!(tv_items[1].id, "vrVid123456");
+        assert_eq!(tv_items[1].duration, "3:10");
+
+        let gated = json!({"contents": {"twoColumnSearchResultsRenderer": {"primaryContents": {"sectionListRenderer": {"contents": [{"itemSectionRenderer": {"contents": [{"backgroundPromoRenderer": {"title": {"runs": [{"text": "Подтвердите свой возраст"}]}}}]}}]}}}}});
+        assert!(is_age_gated_search(&gated));
+        assert!(!is_age_gated_search(&ytm));
     }
 }

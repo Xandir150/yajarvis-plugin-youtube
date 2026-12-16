@@ -541,7 +541,12 @@ impl Youtube {
                 }
             }
         }
-        self.remote.search(query, HeaderMap::new()).await
+        let auth = if self.account.is_signed_in().await {
+            self.auth_headers().await.unwrap_or_default()
+        } else {
+            HeaderMap::new()
+        };
+        self.remote.search(query, auth).await
     }
 
     async fn lookup_known_track(&self, id: &str) -> Option<Track> {
@@ -2058,14 +2063,17 @@ impl Youtube {
         let items = if !personal.is_empty() {
             match self.remote.search_filtered(&query, &filter, personal).await {
                 Ok(found) if !found.is_empty() => found,
-                _ => self
-                    .remote
-                    .search_filtered(&query, &filter, HeaderMap::new())
-                    .await?,
+                _ => {
+                    let auth = self.auth_headers().await.unwrap_or_default();
+                    self.remote
+                        .search_filtered(&query, &filter, auth)
+                        .await?
+                }
             }
         } else {
+            let auth = self.auth_headers().await.unwrap_or_default();
             self.remote
-                .search_filtered(&query, &filter, HeaderMap::new())
+                .search_filtered(&query, &filter, auth)
                 .await?
         };
         Ok(json!({"query": query, "items": items}))
