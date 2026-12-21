@@ -442,6 +442,9 @@ pub struct TrackGuard {
     segments: Arc<RwLock<Arc<[Segment]>>>,
     skipped: HashSet<String>,
     skipped_store: Arc<Mutex<(String, HashSet<String>)>>,
+    /// Matches ajayyy/SponsorBlock (`includeIntersectingSegments = false` on manual seek):
+    /// once segments are available, any segment containing this seek timestamp is marked skipped.
+    pending_manual_seek: Option<f64>,
 }
 
 impl TrackGuard {
@@ -459,7 +462,20 @@ impl TrackGuard {
         if !self.cached_config.enabled {
             return Action::None;
         }
-        let segs = self.segments.read().unwrap();
+        let segs = self.segments.read().unwrap().clone();
+        if let Some(seek_pos) = self.pending_manual_seek.take() {
+            let intersecting: Vec<String> = segs
+                .iter()
+                .filter(|seg| {
+                    let end = if duration > 0.0 { seg.end.min(duration) } else { seg.end };
+                    seg.start < seek_pos && seek_pos < end
+                })
+                .map(|seg| seg.uuid.clone())
+                .collect();
+            if !intersecting.is_empty() {
+                self.mark_skipped(&intersecting);
+            }
+        }
         decide_action(pos, duration, &segs, &self.skipped, &self.cached_config)
     }
 
@@ -514,11 +530,14 @@ impl SponsorBlock {
     }
 
     /// Create a live guard for a track and optionally spawn a non-blocking background fetch.
-    /// Pass `reset_skipped = false` on manual seek/resume so already-skipped segments stay watchable.
+    /// - `reset_skipped = false` on manual seek/resume keeps already-skipped segments watchable.
+    /// - `manual_seek_pos = Some(pos)` matches ajayyy/SponsorBlock: any segment strictly containing
+    ///   `pos` (`start < pos < end`) is skipped for this play, even if it was never auto-skipped before.
     pub fn attach(
         self: &Arc<Self>,
         video_id: &str,
         reset_skipped: bool,
+        manual_seek_pos: Option<f64>,
     ) -> (TrackGuard, Option<tokio::task::JoinHandle<()>>) {
         let initial_skipped = if let Ok(mut store) = self.skipped_store.lock() {
             if reset_skipped || store.0 != video_id {
@@ -544,6 +563,7 @@ impl SponsorBlock {
             segments: segments.clone(),
             skipped: initial_skipped,
             skipped_store: self.skipped_store.clone(),
+            pending_manual_seek: manual_seek_pos.filter(|p| p.is_finite() && *p >= 0.0),
         };
         if !cfg.enabled || !crate::remote::valid_id(video_id) || cfg.active_categories().is_empty() {
             return (guard, None);
@@ -759,7 +779,7 @@ mod tests {
         );
 
         // First play skips the segment.
-        let (mut g1, _) = sb.attach("dQw4w9WgXcQ", true);
+        let (mut g1, _) = sb.attach("dQw4w9WgXcQ", true, None);
         let Action::Skip { uuids, to } = g1.action_at(102.0, 300.0) else {
             panic!("expected skip on first play");
         };
@@ -768,17 +788,46 @@ mod tests {
         g1.mark_skipped(&uuids);
 
         // Manual seek back into the same segment (reset_skipped = false) must NOT skip again.
-        let (mut g2, _) = sb.attach("dQw4w9WgXcQ", false);
+        let (mut g2, _) = sb.attach("dQw4w9WgXcQ", false, Some(100.0));
         assert_eq!(g2.action_at(100.0, 300.0), Action::None);
         assert_eq!(g2.action_at(125.0, 300.0), Action::None);
 
         // Replay / fresh play (reset_skipped = true) skips again.
-        let (mut g3, _) = sb.attach("dQw4w9WgXcQ", true);
+        let (mut g3, _) = sb.attach("dQw4w9WgXcQ", true, None);
         assert!(matches!(g3.action_at(102.0, 300.0), Action::Skip { .. }));
 
         // Switching to a different video clears skipped segments even if reset_skipped = false.
-        let (mut g4, _) = sb.attach("SEgk9DWN0z8", false);
+        let (mut g4, _) = sb.attach("SEgk9DWN0z8", false, None);
         assert!(matches!(g4.action_at(102.0, 300.0), Action::Skip { .. }));
+
+        // Browser-style manual seek right after start (even for a never-skipped segment) plays through.
+        let (mut g5, _) = sb.attach("SEgk9DWN0z8", true, Some(100.001));
+        assert_eq!(g5.action_at(100.001, 300.0), Action::None);
+        assert_eq!(g5.action_at(120.0, 300.0), Action::None);
+
+        // Manual seek right BEFORE segment start still auto-skips upon entering it.
+        let (mut g6, _) = sb.attach("SEgk9DWN0z8", true, Some(99.5));
+        assert_eq!(g6.action_at(99.5, 300.0), Action::None);
+        assert!(matches!(g6.action_at(100.0, 300.0), Action::Skip { .. }));
+
+        // Manual seek to exact start (0.0) of a start-of-video segment still auto-skips.
+        let start_segs: Arc<[Segment]> = Arc::from(vec![Segment {
+            uuid: "intro-0".into(),
+            category: "intro".into(),
+            action_type: "skip".into(),
+            start: 0.0,
+            end: 15.0,
+            votes: 3,
+            locked: 0,
+        }]);
+        sb.config.write().unwrap().intro = CategoryMode::Skip;
+        sb.config_version.fetch_add(1, Ordering::Release);
+        sb.cache.lock().unwrap().insert(
+            "INTROVID001".into(),
+            (Instant::now(), sb.config().cache_fingerprint(), start_segs),
+        );
+        let (mut g7, _) = sb.attach("INTROVID001", true, None);
+        assert!(matches!(g7.action_at(0.0, 300.0), Action::Skip { .. }));
     }
 
     #[test]

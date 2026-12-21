@@ -665,6 +665,7 @@ impl Youtube {
         stream: Option<Stream>,
         keep_playing: bool,
         from_search: bool,
+        manual_seek: bool,
     ) -> oneshot::Receiver<Result<Track, String>> {
         let (notify, result) = oneshot::channel();
         let mut state = self.state.lock().unwrap();
@@ -693,6 +694,7 @@ impl Youtube {
                     stream,
                     keep_playing,
                     from_search,
+                    manual_seek,
                     notify,
                 )
                 .await;
@@ -708,6 +710,7 @@ impl Youtube {
         mut stream: Option<Stream>,
         mut keep_playing: bool,
         mut from_search: bool,
+        mut manual_seek: bool,
         notify: oneshot::Sender<Result<Track, String>>,
     ) {
         let mut notify = Some(notify);
@@ -808,7 +811,11 @@ impl Youtube {
                     }
                 }
             }
-            let (sb_guard, sb_task) = self.sponsorblock.attach(&track.id, !keep_playing);
+            let manual_seek_pos = if manual_seek { Some(start) } else { None };
+            manual_seek = false;
+            let (sb_guard, sb_task) =
+                self.sponsorblock
+                    .attach(&track.id, !keep_playing, manual_seek_pos);
             let _sb_task_guard = AbortOnDrop(sb_task);
             // The audio task owns aplay. Dropping it on pause or stop closes the pipe and kills the child.
             let helper = media::mini1_helper(&self.host.data);
@@ -1178,6 +1185,7 @@ impl Youtube {
             None,
             false,
             from_search,
+            false,
         );
         drop(lock);
         let track = finished.await.map_err(|_| "Воспроизведение отменено")??;
@@ -1233,7 +1241,7 @@ impl Youtube {
         } else {
             let generation = self.halt_transition(pos).await;
             let stream = stream.filter(|st| st.ready.elapsed() < Duration::from_secs(1800));
-            let started = self.launch(generation, vec![track], pos, stream, true, false);
+            let started = self.launch(generation, vec![track], pos, stream, true, false, op == "seek");
             drop(lock);
             match tokio::time::timeout(Duration::from_millis(1200), started).await {
                 Ok(Ok(Ok(_))) | Ok(Err(_)) | Err(_) => {}
@@ -1313,7 +1321,7 @@ impl Youtube {
                     state.related.clear();
                 }
             }
-            let started = self.launch(generation, vec![answer], 0.0, None, false, false);
+            let started = self.launch(generation, vec![answer], 0.0, None, false, false, false);
             drop(lock);
             let track = started.await.map_err(|_| "Воспроизведение отменено")??;
             return Ok(json!({"ok":true,"answer":format!("Включил «{}».",track.title)}));
@@ -1378,7 +1386,7 @@ impl Youtube {
                     state.related = rest;
                 }
             }
-            let started = self.launch(generation, vec![first], 0.0, None, false, false);
+            let started = self.launch(generation, vec![first], 0.0, None, false, false, false);
             drop(lock);
             let track = started.await.map_err(|_| "Воспроизведение отменено")??;
             return Ok(json!({"track": track}));
@@ -1859,7 +1867,7 @@ impl Youtube {
                 state.queue = tracks.into();
             }
         }
-        let finished = self.launch(generation, vec![first], 0.0, None, false, false);
+        let finished = self.launch(generation, vec![first], 0.0, None, false, false, false);
         drop(lock);
         let started = finished.await.map_err(|_| "Воспроизведение отменено")??;
         Ok((started, total))
