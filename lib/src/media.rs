@@ -529,11 +529,12 @@ pub async fn play(
                         break;
                     }
                     if target > timestamp + 0.25 {
+                        let target_gain = volume();
                         let jumped = if target - timestamp <= 8.0 {
-                            audio.skip_until(target, volume()).await
+                            audio.skip_until(target, target_gain).await
                         } else {
-                            match Audio::open(client.clone(), stream.clone(), target, volume()).await {
-                                Ok(mut next_audio) => match next_audio.next_ts(volume()).await {
+                            match Audio::open(client.clone(), stream.clone(), target, target_gain).await {
+                                Ok(mut next_audio) => match next_audio.next_ts(target_gain).await {
                                     Ok(ts) => {
                                         audio = next_audio;
                                         Ok(ts)

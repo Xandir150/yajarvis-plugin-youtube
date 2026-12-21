@@ -1,12 +1,15 @@
 //! SponsorBlock integration: privacy-preserving SHA-256 prefix lookup, live config, and skip/mute planning.
-use jarvis_home_common::bytes;
-use reqwest::{Client, StatusCode, Url};
+use jarvis_home_common::{Host, bytes};
+use reqwest::{StatusCode, Url};
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -342,6 +345,11 @@ pub fn decide_action(
         return Action::None;
     }
 
+    // Fast path: avoid allocating skip_spans on frames outside any segment.
+    if !segments.iter().any(|seg| pos >= seg.start && pos < seg.end) {
+        return Action::None;
+    }
+
     let mut skip_spans: Vec<(&Segment, f64)> = Vec::new();
     let mut mute_active = false;
 
@@ -422,21 +430,35 @@ pub fn decide_action(
 }
 
 /// Shared live view of SponsorBlock settings and segments for the currently playing track.
+/// Uses atomic fast-paths so 20 ms Opus frames do zero heap allocations outside active segments.
 #[derive(Clone)]
 pub struct TrackGuard {
     config: Arc<RwLock<Config>>,
-    segments: Arc<RwLock<Vec<Segment>>>,
+    config_version: Arc<AtomicU64>,
+    cached_version: u64,
+    cached_config: Config,
+    has_segments: Arc<AtomicBool>,
+    segments: Arc<RwLock<Arc<[Segment]>>>,
     skipped: HashSet<String>,
 }
 
 impl TrackGuard {
-    pub fn action_at(&self, pos: f64, duration: f64) -> Action {
-        let cfg = self.config.read().unwrap().clone();
-        if !cfg.enabled {
+    pub fn action_at(&mut self, pos: f64, duration: f64) -> Action {
+        if !self.has_segments.load(Ordering::Acquire) {
+            return Action::None;
+        }
+        let version = self.config_version.load(Ordering::Acquire);
+        if version != self.cached_version {
+            if let Ok(cfg) = self.config.read() {
+                self.cached_config = cfg.clone();
+                self.cached_version = version;
+            }
+        }
+        if !self.cached_config.enabled {
             return Action::None;
         }
         let segs = self.segments.read().unwrap();
-        decide_action(pos, duration, &segs, &self.skipped, &cfg)
+        decide_action(pos, duration, &segs, &self.skipped, &self.cached_config)
     }
 
     pub fn mark_skipped(&mut self, uuids: &[String]) {
@@ -447,23 +469,19 @@ impl TrackGuard {
 }
 
 pub struct SponsorBlock {
+    host: Arc<Host>,
     config: Arc<RwLock<Config>>,
-    cache: Mutex<BTreeMap<String, (Instant, String, Vec<Segment>)>>,
-    client: Mutex<Option<Client>>,
-}
-
-impl Default for SponsorBlock {
-    fn default() -> Self {
-        Self::new(Config::default())
-    }
+    config_version: Arc<AtomicU64>,
+    cache: Mutex<BTreeMap<String, (Instant, String, Arc<[Segment]>)>>,
 }
 
 impl SponsorBlock {
-    pub fn new(config: Config) -> Self {
+    pub fn new(host: Arc<Host>, config: Config) -> Self {
         Self {
+            host,
             config: Arc::new(RwLock::new(config)),
+            config_version: Arc::new(AtomicU64::new(1)),
             cache: Mutex::default(),
-            client: Mutex::default(),
         }
     }
 
@@ -472,6 +490,7 @@ impl SponsorBlock {
         if let Ok(mut guard) = self.config.write() {
             let url_changed = guard.api_url != next.api_url;
             *guard = next;
+            self.config_version.fetch_add(1, Ordering::Release);
             if url_changed && let Ok(mut cache) = self.cache.lock() {
                 cache.clear();
             }
@@ -484,13 +503,20 @@ impl SponsorBlock {
 
     /// Create a live guard for a track and optionally spawn a non-blocking background fetch.
     pub fn attach(self: &Arc<Self>, video_id: &str) -> (TrackGuard, Option<tokio::task::JoinHandle<()>>) {
-        let segments = Arc::new(RwLock::new(Vec::new()));
+        let empty: Arc<[Segment]> = Arc::from([]);
+        let segments = Arc::new(RwLock::new(empty));
+        let has_segments = Arc::new(AtomicBool::new(false));
+        let version = self.config_version.load(Ordering::Acquire);
+        let cfg = self.config();
         let guard = TrackGuard {
             config: self.config.clone(),
+            config_version: self.config_version.clone(),
+            cached_version: version,
+            cached_config: cfg.clone(),
+            has_segments: has_segments.clone(),
             segments: segments.clone(),
             skipped: HashSet::new(),
         };
-        let cfg = self.config();
         if !cfg.enabled || !crate::remote::valid_id(video_id) || cfg.active_categories().is_empty() {
             return (guard, None);
         }
@@ -500,7 +526,9 @@ impl SponsorBlock {
             && at.elapsed() < CACHE_TTL
             && cached_fp == &fp
         {
+            let non_empty = !cached_segs.is_empty();
             *segments.write().unwrap() = cached_segs.clone();
+            has_segments.store(non_empty, Ordering::Release);
             return (guard, None);
         }
         let service = self.clone();
@@ -509,10 +537,12 @@ impl SponsorBlock {
             match service.fetch_segments(&vid, &cfg).await {
                 Ok(found) => {
                     let count = found.len();
+                    let shared: Arc<[Segment]> = Arc::from(found);
                     if count > 0 {
                         log::info!("SponsorBlock: загружено {count} сегм. для {vid}");
                     }
-                    *segments.write().unwrap() = found.clone();
+                    *segments.write().unwrap() = shared.clone();
+                    has_segments.store(count > 0, Ordering::Release);
                     if let Ok(mut cache) = service.cache.lock() {
                         if cache.len() >= CACHE_LIMIT
                             && let Some(oldest) = cache
@@ -522,7 +552,7 @@ impl SponsorBlock {
                         {
                             cache.remove(&oldest);
                         }
-                        cache.insert(vid, (Instant::now(), fp, found));
+                        cache.insert(vid, (Instant::now(), fp, shared));
                     }
                 }
                 Err(err) => {
@@ -531,23 +561,6 @@ impl SponsorBlock {
             }
         });
         (guard, Some(handle))
-    }
-
-    fn http_client(&self) -> Result<Client, String> {
-        let mut slot = self.client.lock().unwrap();
-        if let Some(client) = slot.as_ref() {
-            return Ok(client.clone());
-        }
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(REQUEST_TIMEOUT)
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|_| "не удалось создать HTTP-клиент".to_string())?;
-        *slot = Some(client.clone());
-        Ok(client)
     }
 
     async fn fetch_segments(&self, video_id: &str, cfg: &Config) -> Result<Vec<Segment>, String> {
@@ -566,9 +579,12 @@ impl SponsorBlock {
             .append_pair("categories", &cats_json)
             .append_pair("actionTypes", &acts_json);
 
-        let client = self.http_client()?;
+        // Reuse the core-routed HTTP client so requests share the connection pool and respect VPN settings.
+        let client = self.host.client().await?;
         let response = client
             .get(url)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .timeout(REQUEST_TIMEOUT)
             .send()
             .await
             .map_err(|e| format!("запрос не выполнен: {e}"))?;

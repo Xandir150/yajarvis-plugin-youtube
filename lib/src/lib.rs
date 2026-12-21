@@ -255,7 +255,10 @@ impl Youtube {
         Self {
             remote: Arc::new(Remote::new(host.clone())),
             account: Arc::new(Account::new(host.clone())),
-            sponsorblock: Arc::new(sponsorblock::SponsorBlock::default()),
+            sponsorblock: Arc::new(sponsorblock::SponsorBlock::new(
+                host.clone(),
+                sponsorblock::Config::default(),
+            )),
             host,
             state: Mutex::default(),
             ready: OnceCell::default(),
