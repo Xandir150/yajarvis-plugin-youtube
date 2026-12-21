@@ -808,7 +808,7 @@ impl Youtube {
                     }
                 }
             }
-            let (sb_guard, sb_task) = self.sponsorblock.attach(&track.id);
+            let (sb_guard, sb_task) = self.sponsorblock.attach(&track.id, !keep_playing);
             let _sb_task_guard = AbortOnDrop(sb_task);
             // The audio task owns aplay. Dropping it on pause or stop closes the pipe and kills the child.
             let helper = media::mini1_helper(&self.host.data);
@@ -934,6 +934,7 @@ impl Youtube {
                 if repeat_source.ready.elapsed() < Duration::from_secs(1800) {
                     stream = Some(repeat_source);
                 }
+                keep_playing = false;
                 pending.push_front(track);
                 continue;
             }

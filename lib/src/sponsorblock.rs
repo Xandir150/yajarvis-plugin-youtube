@@ -433,6 +433,7 @@ pub fn decide_action(
 /// Uses atomic fast-paths so 20 ms Opus frames do zero heap allocations outside active segments.
 #[derive(Clone)]
 pub struct TrackGuard {
+    video_id: String,
     config: Arc<RwLock<Config>>,
     config_version: Arc<AtomicU64>,
     cached_version: u64,
@@ -440,6 +441,7 @@ pub struct TrackGuard {
     has_segments: Arc<AtomicBool>,
     segments: Arc<RwLock<Arc<[Segment]>>>,
     skipped: HashSet<String>,
+    skipped_store: Arc<Mutex<(String, HashSet<String>)>>,
 }
 
 impl TrackGuard {
@@ -465,6 +467,13 @@ impl TrackGuard {
         for uuid in uuids {
             self.skipped.insert(uuid.clone());
         }
+        if let Ok(mut store) = self.skipped_store.lock()
+            && store.0 == self.video_id
+        {
+            for uuid in uuids {
+                store.1.insert(uuid.clone());
+            }
+        }
     }
 }
 
@@ -473,6 +482,8 @@ pub struct SponsorBlock {
     config: Arc<RwLock<Config>>,
     config_version: Arc<AtomicU64>,
     cache: Mutex<BTreeMap<String, (Instant, String, Arc<[Segment]>)>>,
+    /// Remembers already-skipped segment UUIDs for the current video so seeking back lets the user watch them.
+    skipped_store: Arc<Mutex<(String, HashSet<String>)>>,
 }
 
 impl SponsorBlock {
@@ -482,6 +493,7 @@ impl SponsorBlock {
             config: Arc::new(RwLock::new(config)),
             config_version: Arc::new(AtomicU64::new(1)),
             cache: Mutex::default(),
+            skipped_store: Arc::new(Mutex::default()),
         }
     }
 
@@ -502,20 +514,36 @@ impl SponsorBlock {
     }
 
     /// Create a live guard for a track and optionally spawn a non-blocking background fetch.
-    pub fn attach(self: &Arc<Self>, video_id: &str) -> (TrackGuard, Option<tokio::task::JoinHandle<()>>) {
+    /// Pass `reset_skipped = false` on manual seek/resume so already-skipped segments stay watchable.
+    pub fn attach(
+        self: &Arc<Self>,
+        video_id: &str,
+        reset_skipped: bool,
+    ) -> (TrackGuard, Option<tokio::task::JoinHandle<()>>) {
+        let initial_skipped = if let Ok(mut store) = self.skipped_store.lock() {
+            if reset_skipped || store.0 != video_id {
+                store.0 = video_id.to_string();
+                store.1.clear();
+            }
+            store.1.clone()
+        } else {
+            HashSet::new()
+        };
         let empty: Arc<[Segment]> = Arc::from([]);
         let segments = Arc::new(RwLock::new(empty));
         let has_segments = Arc::new(AtomicBool::new(false));
         let version = self.config_version.load(Ordering::Acquire);
         let cfg = self.config();
         let guard = TrackGuard {
+            video_id: video_id.to_string(),
             config: self.config.clone(),
             config_version: self.config_version.clone(),
             cached_version: version,
             cached_config: cfg.clone(),
             has_segments: has_segments.clone(),
             segments: segments.clone(),
-            skipped: HashSet::new(),
+            skipped: initial_skipped,
+            skipped_store: self.skipped_store.clone(),
         };
         if !cfg.enabled || !crate::remote::valid_id(video_id) || cfg.active_categories().is_empty() {
             return (guard, None);
@@ -703,6 +731,54 @@ mod tests {
         };
         assert_eq!(cfg.active_categories(), vec!["sponsor"]);
         assert_eq!(cfg.active_action_types(), vec!["skip", "mute"]);
+    }
+
+    #[test]
+    fn skipped_segments_persist_across_seeks_and_reset_on_replay_or_new_track() {
+        let host = Arc::new(Host::new(
+            Arc::new(|_, _| Box::pin(async { Ok(Value::Null) })),
+            std::env::temp_dir(),
+        ));
+        let sb = Arc::new(SponsorBlock::new(host, Config::default()));
+        let segs: Arc<[Segment]> = Arc::from(vec![Segment {
+            uuid: "ad-1".into(),
+            category: "sponsor".into(),
+            action_type: "skip".into(),
+            start: 100.0,
+            end: 150.0,
+            votes: 5,
+            locked: 0,
+        }]);
+        sb.cache.lock().unwrap().insert(
+            "dQw4w9WgXcQ".into(),
+            (Instant::now(), sb.config().cache_fingerprint(), segs.clone()),
+        );
+        sb.cache.lock().unwrap().insert(
+            "SEgk9DWN0z8".into(),
+            (Instant::now(), sb.config().cache_fingerprint(), segs),
+        );
+
+        // First play skips the segment.
+        let (mut g1, _) = sb.attach("dQw4w9WgXcQ", true);
+        let Action::Skip { uuids, to } = g1.action_at(102.0, 300.0) else {
+            panic!("expected skip on first play");
+        };
+        assert_eq!(uuids, vec!["ad-1"]);
+        assert_eq!(to, 150.0);
+        g1.mark_skipped(&uuids);
+
+        // Manual seek back into the same segment (reset_skipped = false) must NOT skip again.
+        let (mut g2, _) = sb.attach("dQw4w9WgXcQ", false);
+        assert_eq!(g2.action_at(100.0, 300.0), Action::None);
+        assert_eq!(g2.action_at(125.0, 300.0), Action::None);
+
+        // Replay / fresh play (reset_skipped = true) skips again.
+        let (mut g3, _) = sb.attach("dQw4w9WgXcQ", true);
+        assert!(matches!(g3.action_at(102.0, 300.0), Action::Skip { .. }));
+
+        // Switching to a different video clears skipped segments even if reset_skipped = false.
+        let (mut g4, _) = sb.attach("SEgk9DWN0z8", false);
+        assert!(matches!(g4.action_at(102.0, 300.0), Action::Skip { .. }));
     }
 
     #[test]
