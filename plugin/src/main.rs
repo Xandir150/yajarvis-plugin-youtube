@@ -28,8 +28,15 @@ impl Plugin {
             let data = std::env::current_dir().map_err(|error| error.to_string())?;
             Ok(jarvis_home_common::Host::new(services.clone(), data))
         };
-        let _ = (&services, params);
+        let _ = &services;
         let entry = Arc::new(jarvis_youtube::Youtube::new(home()?));
+        if let Some(settings) = params["settings"].as_object() {
+            entry.configure(settings);
+        } else if let Ok(data) = std::env::current_dir()
+            && let Ok(Value::Object(map)) = jarvis_home_common::load(&data.join("sponsorblock.json"))
+        {
+            entry.configure(&map);
+        }
         entry.watch();
         Ok(Self(entry))
     }
@@ -41,6 +48,12 @@ impl Plugin {
         match method {
             "music" => plugin.music(params).await,
             "volume" => Ok(plugin.volume(&params)),
+            "configure" => {
+                if let Some(settings) = params.as_object() {
+                    plugin.configure(settings);
+                }
+                Ok(Value::Null)
+            }
             _ => Err(format!("Плагин не поддерживает метод {method}")),
         }
     }

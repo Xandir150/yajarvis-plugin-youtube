@@ -2,6 +2,7 @@ mod account;
 mod media;
 mod player_script;
 mod remote;
+pub mod sponsorblock;
 
 use account::{Account, COOKIES};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -237,6 +238,7 @@ pub struct Youtube {
     host: Arc<Host>,
     account: Arc<Account>,
     remote: Arc<Remote>,
+    sponsorblock: Arc<sponsorblock::SponsorBlock>,
     state: Mutex<State>,
     ready: OnceCell<()>,
     request: AsyncMutex<()>,
@@ -253,6 +255,7 @@ impl Youtube {
         Self {
             remote: Arc::new(Remote::new(host.clone())),
             account: Arc::new(Account::new(host.clone())),
+            sponsorblock: Arc::new(sponsorblock::SponsorBlock::default()),
             host,
             state: Mutex::default(),
             ready: OnceCell::default(),
@@ -263,6 +266,10 @@ impl Youtube {
             closed: AtomicBool::new(false),
             gain: AtomicU32::new(0.475f32.to_bits()),
         }
+    }
+
+    pub fn configure(&self, settings: &serde_json::Map<String, Value>) {
+        self.sponsorblock.configure(settings);
     }
 
     async fn init(&self) -> Result<(), String> {
@@ -790,6 +797,16 @@ impl Youtube {
             );
             let repeat_source = source.clone();
             let mut sent = false;
+            struct AbortOnDrop(Option<JoinHandle<()>>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    if let Some(task) = self.0.take() {
+                        task.abort();
+                    }
+                }
+            }
+            let (sb_guard, sb_task) = self.sponsorblock.attach(&track.id);
+            let _sb_task_guard = AbortOnDrop(sb_task);
             // The audio task owns aplay. Dropping it on pause or stop closes the pipe and kills the child.
             let helper = media::mini1_helper(&self.host.data);
             let outcome = media::play(
@@ -798,6 +815,7 @@ impl Youtube {
                 start,
                 helper.as_deref(),
                 &self.host.services,
+                Some(sb_guard),
                 |pos| {
                     let (first, save_bytes) = {
                         let mut state = self.state.lock().unwrap();

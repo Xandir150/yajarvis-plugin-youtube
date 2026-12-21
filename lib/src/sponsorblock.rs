@@ -1,0 +1,707 @@
+//! SponsorBlock integration: privacy-preserving SHA-256 prefix lookup, live config, and skip/mute planning.
+use jarvis_home_common::bytes;
+use reqwest::{Client, StatusCode, Url};
+use ring::digest::{SHA256, digest};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
+};
+
+pub const DEFAULT_API_URL: &str = "https://sponsor.ajay.app";
+const CACHE_TTL: Duration = Duration::from_secs(3600);
+const CACHE_LIMIT: usize = 64;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_RESPONSE_BYTES: usize = 256 << 10;
+const MERGE_GAP_SEC: f64 = 0.5;
+const PREFIX_HEX_LEN: usize = 5;
+const USER_AGENT: &str = "YaJarvis-YouTube-SponsorBlock/1.0";
+
+/// Action configured by the user for a single SponsorBlock category.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CategoryMode {
+    #[default]
+    Off,
+    Mute,
+    Skip,
+}
+
+impl CategoryMode {
+    fn from_setting(value: Option<&Value>, allow_mute: bool) -> Self {
+        let raw = value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_lowercase();
+        match raw.as_str() {
+            "пропускать" | "skip" => Self::Skip,
+            "приглушать" | "mute" if allow_mute => Self::Mute,
+            _ => Self::Off,
+        }
+    }
+
+    fn as_code(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Mute => "mute",
+            Self::Skip => "skip",
+        }
+    }
+}
+
+/// Only categories applicable to audio-only playback on a smart speaker.
+/// Excluded as non-applicable: `poi_highlight` (timeline jump), `chapter` (visual chapters),
+/// `exclusive_access` (full-video visual label).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub enabled: bool,
+    pub api_url: String,
+    pub min_duration: f64,
+    pub sponsor: CategoryMode,
+    pub selfpromo: CategoryMode,
+    pub interaction: CategoryMode,
+    pub music_offtopic: CategoryMode,
+    pub intro: CategoryMode,
+    pub outro: CategoryMode,
+    pub preview: CategoryMode,
+    pub hook: CategoryMode,
+    pub filler: CategoryMode,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            api_url: DEFAULT_API_URL.into(),
+            min_duration: 1.0,
+            sponsor: CategoryMode::Skip,
+            selfpromo: CategoryMode::Skip,
+            interaction: CategoryMode::Off,
+            music_offtopic: CategoryMode::Skip,
+            intro: CategoryMode::Off,
+            outro: CategoryMode::Off,
+            preview: CategoryMode::Off,
+            hook: CategoryMode::Off,
+            filler: CategoryMode::Off,
+        }
+    }
+}
+
+impl Config {
+    pub fn from_settings(settings: &Map<String, Value>) -> Self {
+        let enabled = settings
+            .get("sb_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let api_url = settings
+            .get("sb_api_url")
+            .and_then(Value::as_str)
+            .and_then(normalize_api_url)
+            .unwrap_or_else(|| {
+                if let Some(raw) = settings.get("sb_api_url").and_then(Value::as_str)
+                    && !raw.trim().is_empty()
+                {
+                    log::warn!("SponsorBlock: некорректный URL сервера «{raw}», использую {DEFAULT_API_URL}");
+                }
+                DEFAULT_API_URL.into()
+            });
+        let min_duration = settings
+            .get("sb_min_duration")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 30.0))
+            .unwrap_or(1.0);
+        let cat = |key: &str, default: CategoryMode, allow_mute: bool| -> CategoryMode {
+            if settings.contains_key(key) {
+                CategoryMode::from_setting(settings.get(key), allow_mute)
+            } else {
+                default
+            }
+        };
+        Self {
+            enabled,
+            api_url,
+            min_duration,
+            sponsor: cat("sb_cat_sponsor", CategoryMode::Skip, true),
+            selfpromo: cat("sb_cat_selfpromo", CategoryMode::Skip, true),
+            interaction: cat("sb_cat_interaction", CategoryMode::Off, true),
+            music_offtopic: cat("sb_cat_music_offtopic", CategoryMode::Skip, false),
+            intro: cat("sb_cat_intro", CategoryMode::Off, false),
+            outro: cat("sb_cat_outro", CategoryMode::Off, false),
+            preview: cat("sb_cat_preview", CategoryMode::Off, false),
+            hook: cat("sb_cat_hook", CategoryMode::Off, false),
+            filler: cat("sb_cat_filler", CategoryMode::Off, false),
+        }
+    }
+
+    pub fn mode_for(&self, category: &str) -> CategoryMode {
+        if !self.enabled {
+            return CategoryMode::Off;
+        }
+        match category {
+            "sponsor" => self.sponsor,
+            "selfpromo" => self.selfpromo,
+            "interaction" => self.interaction,
+            "music_offtopic" => self.music_offtopic,
+            "intro" => self.intro,
+            "outro" => self.outro,
+            "preview" => self.preview,
+            "hook" => self.hook,
+            "filler" => self.filler,
+            _ => CategoryMode::Off,
+        }
+    }
+
+    pub fn active_categories(&self) -> Vec<&'static str> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let all: [(&'static str, CategoryMode); 9] = [
+            ("sponsor", self.sponsor),
+            ("selfpromo", self.selfpromo),
+            ("interaction", self.interaction),
+            ("music_offtopic", self.music_offtopic),
+            ("intro", self.intro),
+            ("outro", self.outro),
+            ("preview", self.preview),
+            ("hook", self.hook),
+            ("filler", self.filler),
+        ];
+        all.into_iter()
+            .filter_map(|(name, mode)| (mode != CategoryMode::Off).then_some(name))
+            .collect()
+    }
+
+    pub fn active_action_types(&self) -> Vec<&'static str> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let modes = [
+            self.sponsor,
+            self.selfpromo,
+            self.interaction,
+            self.music_offtopic,
+            self.intro,
+            self.outro,
+            self.preview,
+            self.hook,
+            self.filler,
+        ];
+        // Запрашиваем оба типа: большинство сегментов в базе имеют actionType="skip",
+        // а при режиме «Приглушать» мы локально заглушаем их звук.
+        if modes.iter().any(|m| *m != CategoryMode::Off) {
+            vec!["skip", "mute"]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn cache_fingerprint(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.api_url,
+            self.sponsor.as_code(),
+            self.selfpromo.as_code(),
+            self.interaction.as_code(),
+            self.music_offtopic.as_code(),
+            self.intro.as_code(),
+            self.outro.as_code(),
+            self.preview.as_code(),
+            self.hook.as_code(),
+            self.filler.as_code(),
+        )
+    }
+}
+
+pub fn normalize_api_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Some(DEFAULT_API_URL.into());
+    }
+    let url = Url::parse(trimmed).ok()?;
+    if !matches!(url.scheme(), "https" | "http") {
+        return None;
+    }
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
+pub fn sha256_prefix(video_id: &str) -> String {
+    let hash = digest(&SHA256, video_id.as_bytes());
+    hex::encode(&hash.as_ref()[..3])[..PREFIX_HEX_LEN].to_string()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Segment {
+    pub uuid: String,
+    pub category: String,
+    pub action_type: String,
+    pub start: f64,
+    pub end: f64,
+    pub votes: i64,
+    pub locked: i64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    None,
+    Mute,
+    Skip { uuids: Vec<String>, to: f64 },
+}
+
+#[derive(Deserialize)]
+struct ApiVideoEntry {
+    #[serde(rename = "videoID", default)]
+    video_id: String,
+    #[serde(default)]
+    segments: Vec<ApiSegment>,
+}
+
+#[derive(Deserialize)]
+struct ApiSegment {
+    #[serde(default)]
+    segment: Vec<f64>,
+    #[serde(rename = "UUID", default)]
+    uuid: String,
+    #[serde(default)]
+    category: String,
+    #[serde(rename = "actionType", default = "default_action")]
+    action_type: String,
+    #[serde(default)]
+    locked: i64,
+    #[serde(default)]
+    votes: i64,
+}
+
+fn default_action() -> String {
+    "skip".into()
+}
+
+pub fn parse_prefix_response(body: &[u8], target_video_id: &str) -> Result<Vec<Segment>, String> {
+    let entries: Vec<ApiVideoEntry> =
+        serde_json::from_slice(body).map_err(|_| "некорректный JSON от SponsorBlock".to_string())?;
+    let mut segments = Vec::new();
+    for entry in entries {
+        if entry.video_id != target_video_id {
+            continue;
+        }
+        for raw in entry.segments {
+            if raw.segment.len() != 2 {
+                continue;
+            }
+            let start = raw.segment[0];
+            let end = raw.segment[1];
+            if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+                continue;
+            }
+            if !matches!(raw.action_type.as_str(), "skip" | "mute") {
+                continue;
+            }
+            if raw.votes < 0 && raw.locked == 0 {
+                continue;
+            }
+            let uuid = if raw.uuid.is_empty() {
+                format!("{}:{start:.2}-{end:.2}", raw.category)
+            } else {
+                raw.uuid
+            };
+            segments.push(Segment {
+                uuid,
+                category: raw.category,
+                action_type: raw.action_type,
+                start,
+                end,
+                votes: raw.votes,
+                locked: raw.locked,
+            });
+        }
+    }
+    segments.sort_by(|a, b| a.start.total_cmp(&b.start));
+    Ok(segments)
+}
+
+/// Evaluate which SponsorBlock action (if any) applies at playback timestamp `pos`.
+/// - Respects live `config` (toggling off or changing categories applies immediately).
+/// - Merges adjacent/overlapping `skip` intervals so multi-category ad blocks jump once.
+/// - `skip` takes precedence over `mute`.
+pub fn decide_action(
+    pos: f64,
+    duration: f64,
+    segments: &[Segment],
+    skipped: &HashSet<String>,
+    config: &Config,
+) -> Action {
+    if !config.enabled || !pos.is_finite() || pos < 0.0 || segments.is_empty() {
+        return Action::None;
+    }
+
+    let mut skip_spans: Vec<(&Segment, f64)> = Vec::new();
+    let mut mute_active = false;
+
+    for seg in segments {
+        let mode = config.mode_for(&seg.category);
+        if mode == CategoryMode::Off {
+            continue;
+        }
+        let end = if duration > 0.0 {
+            seg.end.min(duration)
+        } else {
+            seg.end
+        };
+        if end <= seg.start || (end - seg.start) < config.min_duration {
+            continue;
+        }
+        // Only apply action types matching what the user configured (API may return both skip & mute).
+        let effective = match (mode, seg.action_type.as_str()) {
+            (CategoryMode::Skip, "skip") => CategoryMode::Skip,
+            (CategoryMode::Skip, "mute") => CategoryMode::Mute,
+            (CategoryMode::Mute, "skip") | (CategoryMode::Mute, "mute") => CategoryMode::Mute,
+            _ => CategoryMode::Off,
+        };
+        match effective {
+            CategoryMode::Skip => {
+                if !skipped.contains(&seg.uuid) {
+                    skip_spans.push((seg, end));
+                }
+            }
+            CategoryMode::Mute => {
+                if pos >= seg.start && pos < end {
+                    mute_active = true;
+                }
+            }
+            CategoryMode::Off => {}
+        }
+    }
+
+    // Check if `pos` falls inside any skip span; if so, merge chained/overlapping spans.
+    let mut hit_idx = None;
+    for (idx, (seg, end)) in skip_spans.iter().enumerate() {
+        if pos >= seg.start && pos < *end {
+            hit_idx = Some(idx);
+            break;
+        }
+    }
+    if let Some(start_idx) = hit_idx {
+        let (_, mut max_end) = skip_spans[start_idx];
+        let mut uuids = vec![skip_spans[start_idx].0.uuid.clone()];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (seg, end) in &skip_spans {
+                if !uuids.contains(&seg.uuid)
+                    && seg.start <= max_end + MERGE_GAP_SEC
+                    && *end > max_end
+                {
+                    max_end = *end;
+                    uuids.push(seg.uuid.clone());
+                    changed = true;
+                } else if !uuids.contains(&seg.uuid)
+                    && seg.start <= max_end + MERGE_GAP_SEC
+                    && seg.start >= skip_spans[start_idx].0.start
+                    && *end <= max_end
+                {
+                    uuids.push(seg.uuid.clone());
+                }
+            }
+        }
+        return Action::Skip { uuids, to: max_end };
+    }
+
+    if mute_active {
+        Action::Mute
+    } else {
+        Action::None
+    }
+}
+
+/// Shared live view of SponsorBlock settings and segments for the currently playing track.
+#[derive(Clone)]
+pub struct TrackGuard {
+    config: Arc<RwLock<Config>>,
+    segments: Arc<RwLock<Vec<Segment>>>,
+    skipped: HashSet<String>,
+}
+
+impl TrackGuard {
+    pub fn action_at(&self, pos: f64, duration: f64) -> Action {
+        let cfg = self.config.read().unwrap().clone();
+        if !cfg.enabled {
+            return Action::None;
+        }
+        let segs = self.segments.read().unwrap();
+        decide_action(pos, duration, &segs, &self.skipped, &cfg)
+    }
+
+    pub fn mark_skipped(&mut self, uuids: &[String]) {
+        for uuid in uuids {
+            self.skipped.insert(uuid.clone());
+        }
+    }
+}
+
+pub struct SponsorBlock {
+    config: Arc<RwLock<Config>>,
+    cache: Mutex<BTreeMap<String, (Instant, String, Vec<Segment>)>>,
+    client: Mutex<Option<Client>>,
+}
+
+impl Default for SponsorBlock {
+    fn default() -> Self {
+        Self::new(Config::default())
+    }
+}
+
+impl SponsorBlock {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config: Arc::new(RwLock::new(config)),
+            cache: Mutex::default(),
+            client: Mutex::default(),
+        }
+    }
+
+    pub fn configure(&self, settings: &Map<String, Value>) {
+        let next = Config::from_settings(settings);
+        if let Ok(mut guard) = self.config.write() {
+            let url_changed = guard.api_url != next.api_url;
+            *guard = next;
+            if url_changed && let Ok(mut cache) = self.cache.lock() {
+                cache.clear();
+            }
+        }
+    }
+
+    pub fn config(&self) -> Config {
+        self.config.read().unwrap().clone()
+    }
+
+    /// Create a live guard for a track and optionally spawn a non-blocking background fetch.
+    pub fn attach(self: &Arc<Self>, video_id: &str) -> (TrackGuard, Option<tokio::task::JoinHandle<()>>) {
+        let segments = Arc::new(RwLock::new(Vec::new()));
+        let guard = TrackGuard {
+            config: self.config.clone(),
+            segments: segments.clone(),
+            skipped: HashSet::new(),
+        };
+        let cfg = self.config();
+        if !cfg.enabled || !crate::remote::valid_id(video_id) || cfg.active_categories().is_empty() {
+            return (guard, None);
+        }
+        let fp = cfg.cache_fingerprint();
+        if let Ok(cache) = self.cache.lock()
+            && let Some((at, cached_fp, cached_segs)) = cache.get(video_id)
+            && at.elapsed() < CACHE_TTL
+            && cached_fp == &fp
+        {
+            *segments.write().unwrap() = cached_segs.clone();
+            return (guard, None);
+        }
+        let service = self.clone();
+        let vid = video_id.to_string();
+        let handle = tokio::spawn(async move {
+            match service.fetch_segments(&vid, &cfg).await {
+                Ok(found) => {
+                    let count = found.len();
+                    if count > 0 {
+                        log::info!("SponsorBlock: загружено {count} сегм. для {vid}");
+                    }
+                    *segments.write().unwrap() = found.clone();
+                    if let Ok(mut cache) = service.cache.lock() {
+                        if cache.len() >= CACHE_LIMIT
+                            && let Some(oldest) = cache
+                                .iter()
+                                .min_by_key(|(_, (at, _, _))| *at)
+                                .map(|(k, _)| k.clone())
+                        {
+                            cache.remove(&oldest);
+                        }
+                        cache.insert(vid, (Instant::now(), fp, found));
+                    }
+                }
+                Err(err) => {
+                    log::warn!("SponsorBlock: {err}");
+                }
+            }
+        });
+        (guard, Some(handle))
+    }
+
+    fn http_client(&self) -> Result<Client, String> {
+        let mut slot = self.client.lock().unwrap();
+        if let Some(client) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(|_| "не удалось создать HTTP-клиент".to_string())?;
+        *slot = Some(client.clone());
+        Ok(client)
+    }
+
+    async fn fetch_segments(&self, video_id: &str, cfg: &Config) -> Result<Vec<Segment>, String> {
+        let categories = cfg.active_categories();
+        let actions = cfg.active_action_types();
+        if categories.is_empty() || actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prefix = sha256_prefix(video_id);
+        let cats_json = serde_json::to_string(&categories).map_err(|e| e.to_string())?;
+        let acts_json = serde_json::to_string(&actions).map_err(|e| e.to_string())?;
+        let mut url = Url::parse(&format!("{}/api/skipSegments/{prefix}", cfg.api_url))
+            .map_err(|_| "неверный URL SponsorBlock".to_string())?;
+        url.query_pairs_mut()
+            .append_pair("service", "YouTube")
+            .append_pair("categories", &cats_json)
+            .append_pair("actionTypes", &acts_json);
+
+        let client = self.http_client()?;
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("запрос не выполнен: {e}"))?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !response.status().is_success() {
+            return Err(format!("сервер вернул HTTP {}", response.status().as_u16()));
+        }
+        let body = bytes(response, MAX_RESPONSE_BYTES).await?;
+        parse_prefix_response(&body, video_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn api_url_validation_rejects_credentials_and_queries() {
+        assert_eq!(normalize_api_url("https://sponsor.ajay.app/"), Some("https://sponsor.ajay.app".into()));
+        assert_eq!(normalize_api_url("http://192.168.1.10:8080/sb/"), Some("http://192.168.1.10:8080/sb".into()));
+        assert_eq!(normalize_api_url(""), Some(DEFAULT_API_URL.into()));
+        assert_eq!(normalize_api_url("ftp://sponsor.ajay.app"), None);
+        assert_eq!(normalize_api_url("https://user:pass@sponsor.ajay.app"), None);
+        assert_eq!(normalize_api_url("https://sponsor.ajay.app?x=1"), None);
+        assert_eq!(normalize_api_url("not a url"), None);
+    }
+
+    #[test]
+    fn sha256_prefix_matches_sponsorblock_spec() {
+        assert_eq!(sha256_prefix("dQw4w9WgXcQ"), "5f6b0");
+    }
+
+    #[test]
+    fn parse_filters_invalid_other_videos_and_downvoted() {
+        let body = serde_json::to_vec(&json!([
+            {
+                "videoID": "OTHERVIDEO1",
+                "segments": [{
+                    "UUID": "other",
+                    "category": "sponsor",
+                    "actionType": "skip",
+                    "segment": [10.0, 30.0],
+                    "votes": 5,
+                    "locked": 1
+                }]
+            },
+            {
+                "videoID": "dQw4w9WgXcQ",
+                "segments": [
+                    {"UUID": "good", "category": "sponsor", "actionType": "skip", "segment": [20.0, 40.0], "votes": 0, "locked": 0},
+                    {"UUID": "bad-votes", "category": "sponsor", "actionType": "skip", "segment": [50.0, 60.0], "votes": -2, "locked": 0},
+                    {"UUID": "locked-neg", "category": "intro", "actionType": "skip", "segment": [0.0, 5.0], "votes": -1, "locked": 1},
+                    {"UUID": "full-label", "category": "exclusive_access", "actionType": "full", "segment": [0.0, 0.0], "votes": 1, "locked": 0},
+                    {"UUID": "poi", "category": "poi_highlight", "actionType": "poi", "segment": [15.0, 15.0], "votes": 1, "locked": 0},
+                    {"UUID": "chapter", "category": "chapter", "actionType": "chapter", "segment": [0.0, 100.0], "votes": 1, "locked": 0},
+                    {"UUID": "backwards", "category": "sponsor", "actionType": "skip", "segment": [30.0, 20.0], "votes": 1, "locked": 0},
+                    {"UUID": "mute-ok", "category": "selfpromo", "actionType": "mute", "segment": [70.0, 80.0], "votes": 1, "locked": 0}
+                ]
+            }
+        ])).unwrap();
+        let segs = parse_prefix_response(&body, "dQw4w9WgXcQ").unwrap();
+        let ids: Vec<&str> = segs.iter().map(|s| s.uuid.as_str()).collect();
+        assert_eq!(ids, vec!["locked-neg", "good", "mute-ok"]);
+    }
+
+    #[test]
+    fn merges_overlapping_skip_segments_and_prevents_repeat_skip() {
+        let cfg = Config {
+            intro: CategoryMode::Skip,
+            ..Config::default()
+        };
+        let segs = vec![
+            Segment { uuid: "a".into(), category: "sponsor".into(), action_type: "skip".into(), start: 10.0, end: 25.0, votes: 1, locked: 0 },
+            Segment { uuid: "b".into(), category: "selfpromo".into(), action_type: "skip".into(), start: 25.3, end: 40.0, votes: 1, locked: 0 },
+            Segment { uuid: "c".into(), category: "sponsor".into(), action_type: "skip".into(), start: 50.0, end: 50.4, votes: 1, locked: 0 },
+        ];
+        assert_eq!(decide_action(5.0, 120.0, &segs, &HashSet::new(), &cfg), Action::None);
+        assert_eq!(
+            decide_action(12.0, 120.0, &segs, &HashSet::new(), &cfg),
+            Action::Skip { uuids: vec!["a".into(), "b".into()], to: 40.0 }
+        );
+        // Tiny segment < min_duration (1.0s) is ignored.
+        assert_eq!(decide_action(50.1, 120.0, &segs, &HashSet::new(), &cfg), Action::None);
+
+        let mut skipped = HashSet::new();
+        skipped.insert("a".into());
+        skipped.insert("b".into());
+        assert_eq!(decide_action(12.0, 120.0, &segs, &skipped, &cfg), Action::None);
+    }
+
+    #[test]
+    fn mute_mode_and_disable_switch_work_immediately() {
+        let mut cfg = Config {
+            sponsor: CategoryMode::Mute,
+            ..Config::default()
+        };
+        let segs = vec![
+            Segment { uuid: "s1".into(), category: "sponsor".into(), action_type: "skip".into(), start: 10.0, end: 20.0, votes: 1, locked: 0 },
+        ];
+        assert_eq!(decide_action(12.0, 120.0, &segs, &HashSet::new(), &cfg), Action::Mute);
+        assert_eq!(decide_action(20.0, 120.0, &segs, &HashSet::new(), &cfg), Action::None);
+        cfg.enabled = false;
+        assert_eq!(decide_action(12.0, 120.0, &segs, &HashSet::new(), &cfg), Action::None);
+    }
+
+    #[test]
+    fn mute_only_config_still_fetches_skip_segments_to_mute_locally() {
+        let cfg = Config {
+            sponsor: CategoryMode::Mute,
+            selfpromo: CategoryMode::Off,
+            music_offtopic: CategoryMode::Off,
+            ..Config::default()
+        };
+        assert_eq!(cfg.active_categories(), vec!["sponsor"]);
+        assert_eq!(cfg.active_action_types(), vec!["skip", "mute"]);
+    }
+
+    #[test]
+    fn settings_parser_respects_defaults_and_russian_labels() {
+        let mut map = Map::new();
+        map.insert("sb_enabled".into(), json!(true));
+        map.insert("sb_cat_sponsor".into(), json!("Приглушать"));
+        map.insert("sb_cat_music_offtopic".into(), json!("Приглушать")); // mute disallowed -> Off
+        map.insert("sb_cat_filler".into(), json!("Пропускать"));
+        map.insert("sb_min_duration".into(), json!(2.5));
+        let cfg = Config::from_settings(&map);
+        assert_eq!(cfg.sponsor, CategoryMode::Mute);
+        assert_eq!(cfg.selfpromo, CategoryMode::Skip); // default preserved
+        assert_eq!(cfg.music_offtopic, CategoryMode::Off);
+        assert_eq!(cfg.filler, CategoryMode::Skip);
+        assert!((cfg.min_duration - 2.5).abs() < 1e-6);
+    }
+}
