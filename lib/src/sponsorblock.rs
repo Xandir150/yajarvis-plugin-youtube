@@ -442,8 +442,9 @@ pub struct TrackGuard {
     segments: Arc<RwLock<Arc<[Segment]>>>,
     skipped: HashSet<String>,
     skipped_store: Arc<Mutex<(String, HashSet<String>)>>,
-    /// Matches ajayyy/SponsorBlock (`includeIntersectingSegments = false` on manual seek):
-    /// once segments are available, any segment containing this seek timestamp is marked skipped.
+    /// Matches ajayyy/SponsorBlock (`seekingListener` recalculates from where the seek landed):
+    /// once segments are available, only segments strictly containing this seek timestamp
+    /// remain suppressed; segments starting at or after `seek_pos` are re-armed for auto-skip.
     pending_manual_seek: Option<f64>,
 }
 
@@ -464,16 +465,17 @@ impl TrackGuard {
         }
         let segs = self.segments.read().unwrap().clone();
         if let Some(seek_pos) = self.pending_manual_seek.take() {
-            let intersecting: Vec<String> = segs
-                .iter()
-                .filter(|seg| {
-                    let end = if duration > 0.0 { seg.end.min(duration) } else { seg.end };
-                    seg.start < seek_pos && seek_pos < end
-                })
-                .map(|seg| seg.uuid.clone())
-                .collect();
-            if !intersecting.is_empty() {
-                self.mark_skipped(&intersecting);
+            self.skipped.clear();
+            for seg in segs.iter() {
+                let end = if duration > 0.0 { seg.end.min(duration) } else { seg.end };
+                if seg.start < seek_pos && seek_pos < end {
+                    self.skipped.insert(seg.uuid.clone());
+                }
+            }
+            if let Ok(mut store) = self.skipped_store.lock()
+                && store.0 == self.video_id
+            {
+                store.1 = self.skipped.clone();
             }
         }
         decide_action(pos, duration, &segs, &self.skipped, &self.cached_config)
@@ -530,9 +532,10 @@ impl SponsorBlock {
     }
 
     /// Create a live guard for a track and optionally spawn a non-blocking background fetch.
-    /// - `reset_skipped = false` on manual seek/resume keeps already-skipped segments watchable.
-    /// - `manual_seek_pos = Some(pos)` matches ajayyy/SponsorBlock: any segment strictly containing
-    ///   `pos` (`start < pos < end`) is skipped for this play, even if it was never auto-skipped before.
+    /// - `reset_skipped = false` on pause/resume keeps already-skipped segments watchable.
+    /// - `manual_seek_pos = Some(pos)` matches ajayyy/SponsorBlock: only segments strictly
+    ///   containing `pos` (`start < pos < end`) stay suppressed; seeking back before a segment
+    ///   re-arms auto-skip for it.
     pub fn attach(
         self: &Arc<Self>,
         video_id: &str,
@@ -787,10 +790,27 @@ mod tests {
         assert_eq!(to, 150.0);
         g1.mark_skipped(&uuids);
 
-        // Manual seek back into the same segment (reset_skipped = false) must NOT skip again.
-        let (mut g2, _) = sb.attach("dQw4w9WgXcQ", false, Some(100.0));
-        assert_eq!(g2.action_at(100.0, 300.0), Action::None);
+        // Manual seek strictly inside the same segment plays through (no repeat skip).
+        let (mut g2, _) = sb.attach("dQw4w9WgXcQ", false, Some(125.0));
         assert_eq!(g2.action_at(125.0, 300.0), Action::None);
+        assert_eq!(g2.action_at(140.0, 300.0), Action::None);
+
+        // Resume inside that segment without seeking keeps it watchable.
+        let (mut g2_resume, _) = sb.attach("dQw4w9WgXcQ", false, None);
+        assert_eq!(g2_resume.action_at(130.0, 300.0), Action::None);
+
+        // Manual seek back BEFORE the same segment re-arms auto-skip (exact browser behavior).
+        let (mut g2_before, _) = sb.attach("dQw4w9WgXcQ", false, Some(95.0));
+        assert_eq!(g2_before.action_at(95.0, 300.0), Action::None);
+        assert!(matches!(g2_before.action_at(100.0, 300.0), Action::Skip { .. }));
+
+        // Manual seek to exact segment start (100.0) also auto-skips.
+        let (mut g2_edge, _) = sb.attach("dQw4w9WgXcQ", false, Some(100.0));
+        assert!(matches!(g2_edge.action_at(100.0, 300.0), Action::Skip { .. }));
+
+        // Seeking into the segment again after re-skip lets the user watch it again.
+        let (mut g2_rewatch, _) = sb.attach("dQw4w9WgXcQ", false, Some(100.5));
+        assert_eq!(g2_rewatch.action_at(100.5, 300.0), Action::None);
 
         // Replay / fresh play (reset_skipped = true) skips again.
         let (mut g3, _) = sb.attach("dQw4w9WgXcQ", true, None);
@@ -806,7 +826,7 @@ mod tests {
         assert_eq!(g5.action_at(120.0, 300.0), Action::None);
 
         // Manual seek right BEFORE segment start still auto-skips upon entering it.
-        let (mut g6, _) = sb.attach("SEgk9DWN0z8", true, Some(99.5));
+        let (mut g6, _) = sb.attach("SEgk9DWN0z8", false, Some(99.5));
         assert_eq!(g6.action_at(99.5, 300.0), Action::None);
         assert!(matches!(g6.action_at(100.0, 300.0), Action::Skip { .. }));
 

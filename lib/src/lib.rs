@@ -82,6 +82,7 @@ struct State {
     repeat: bool,
     repeat_all: bool,
     playlist: bool,
+    paused_seek: bool,
     played: VecDeque<Track>,
     error: String,
     task: Option<JoinHandle<()>>,
@@ -482,6 +483,7 @@ impl Youtube {
             }
             if !pause {
                 state.proposal = None;
+                state.paused_seek = false;
                 state.error.clear();
             }
             (active, state.generation, state.task.take(), save_bytes)
@@ -1230,6 +1232,7 @@ impl Youtube {
                 let mut state = self.state.lock().unwrap();
                 if state.generation == generation {
                     state.pos = pos;
+                    state.paused_seek = true;
                     self.record_progress(&mut state, false)
                 } else {
                     None
@@ -1239,9 +1242,14 @@ impl Youtube {
                 self.persist_progress_sync(bytes).await;
             }
         } else {
+            let manual_seek = {
+                let mut state = self.state.lock().unwrap();
+                let was_paused_seek = std::mem::take(&mut state.paused_seek);
+                op == "seek" || (op == "resume" && was_paused_seek)
+            };
             let generation = self.halt_transition(pos).await;
             let stream = stream.filter(|st| st.ready.elapsed() < Duration::from_secs(1800));
-            let started = self.launch(generation, vec![track], pos, stream, true, false, op == "seek");
+            let started = self.launch(generation, vec![track], pos, stream, true, false, manual_seek);
             drop(lock);
             match tokio::time::timeout(Duration::from_millis(1200), started).await {
                 Ok(Ok(Ok(_))) | Ok(Err(_)) | Err(_) => {}
