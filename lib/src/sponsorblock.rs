@@ -97,7 +97,7 @@ impl Config {
         let enabled = settings
             .get("sb_enabled")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let api_url = settings
             .get("sb_api_url")
             .and_then(Value::as_str)
@@ -852,6 +852,7 @@ mod tests {
 
     #[test]
     fn settings_parser_respects_defaults_and_russian_labels() {
+        assert!(!Config::from_settings(&Map::new()).enabled); // включает сам пользователь
         let mut map = Map::new();
         map.insert("sb_enabled".into(), json!(true));
         map.insert("sb_cat_sponsor".into(), json!("Приглушать"));

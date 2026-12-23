@@ -260,7 +260,7 @@ impl Youtube {
             account: Arc::new(Account::new(host.clone())),
             sponsorblock: Arc::new(sponsorblock::SponsorBlock::new(
                 host.clone(),
-                sponsorblock::Config::default(),
+                sponsorblock::Config { enabled: false, ..Default::default() },
             )),
             host,
             state: Mutex::default(),

@@ -19,8 +19,8 @@
       "key": "sb_enabled",
       "label": "Включить SponsorBlock",
       "type": "bool",
-      "hint": "Загружать разметку сегментов по SHA-256 префиксу videoID и пропускать или приглушать выбранные категории.",
-      "default": true
+      "hint": "Пропускать рекламу в роликах по разметке sponsor.ajay.app. Сервис видит адрес колонки и часть хеша ролика, но не сам ролик.",
+      "default": false
     },
     {
       "key": "sb_cat_sponsor",
