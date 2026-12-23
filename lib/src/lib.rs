@@ -8,8 +8,8 @@ use account::{Account, COOKIES};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use jarvis_home_common::{Host, load, normal, random, save, text};
 use remote::{
-    Playlist, Remote, SearchFilter, SearchItem, Stream, Track, normalize_playlist_id,
-    playlist_id_from_url, valid_id, video_id,
+    Playlist, Remote, SearchFilter, SearchItem, SearchPage, Stream, Track,
+    normalize_playlist_id, playlist_id_from_url, valid_id, video_id,
 };
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -1510,6 +1510,7 @@ impl Youtube {
             "like" => self.like_op(args).await,
             "dislike" => self.dislike_op(args).await,
             "search" => self.search_op(args).await,
+            "suggest" => self.suggest_op(args).await,
             "unqueue" | "queue_move" => {
                 let _lock = self.request.lock().await;
                 let radio = self.radio().await;
@@ -2052,20 +2053,36 @@ impl Youtube {
         Ok(json!({"id": id, "disliked": true}))
     }
 
-    async fn search_op(&self, args: &Value) -> Result<Value, String> {
+    async fn suggest_op(&self, args: &Value) -> Result<Value, String> {
         let query = text(&args["query"]).trim().to_string();
         if query.is_empty() {
+            return Ok(json!({"query": "", "suggestions": []}));
+        }
+        if query.chars().count() > 512 {
+            return Err("Слишком длинный запрос".into());
+        }
+        let suggestions = self.remote.suggest(&query).await?;
+        Ok(json!({"query": query, "suggestions": suggestions}))
+    }
+
+    async fn search_op(&self, args: &Value) -> Result<Value, String> {
+        let query = text(&args["query"]).trim().to_string();
+        let continuation = text(&args["continuation"]).trim().to_string();
+        if query.is_empty() && continuation.is_empty() {
             return Err("Введите запрос для поиска".into());
         }
-        if query.len() > 2048 {
+        if query.len() > 2048 || continuation.len() > 8192 {
             return Err("Слишком длинный запрос".into());
         }
         let kind = match text(&args["type"]).trim() {
             "playlist" => "playlist",
+            "shorts" => "shorts",
             "all" => "all",
             _ => "video",
         };
-        if let Some(id) = video_id(&query).or_else(|| valid_id(&query).then(|| query.clone())) {
+        if continuation.is_empty()
+            && let Some(id) = video_id(&query).or_else(|| valid_id(&query).then(|| query.clone()))
+        {
             let mut track = self
                 .lookup_known_track(&id)
                 .await
@@ -2092,10 +2109,16 @@ impl Youtube {
                     author: track.author,
                     thumb: format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
                     ..Default::default()
-                }]
+                }],
+                "continuation": "",
+                "chips": [],
+                "correction": Value::Null,
+                "blurred": false
             }));
         }
-        if let Some(pid) = playlist_id_from_url(&query) {
+        if continuation.is_empty()
+            && let Some(pid) = playlist_id_from_url(&query)
+        {
             let title = self
                 .library_cache
                 .lock()
@@ -2112,7 +2135,11 @@ impl Youtube {
                     id: pid,
                     title,
                     ..Default::default()
-                }]
+                }],
+                "continuation": "",
+                "chips": [],
+                "correction": Value::Null,
+                "blurred": false
             }));
         }
         let filter = SearchFilter {
@@ -2121,16 +2148,32 @@ impl Youtube {
             date: text(&args["date"]).trim().to_string(),
             duration: text(&args["duration"]).trim().to_string(),
             live: args["live"] == true,
+            hd: args["hd"] == true,
+            subtitles: args["subtitles"] == true,
+            raw_params: text(&args["params"]).trim().to_string(),
+            continuation,
+        };
+        let has_matching = |page: &SearchPage| {
+            if filter.kind == "playlist" {
+                !page.items.is_empty()
+            } else {
+                page.items.iter().any(|i| i.kind == "video")
+            }
         };
         let personal = self.account.web_headers();
-        let items = if !personal.is_empty() {
+        let page = if !personal.is_empty() {
             match self.remote.search_filtered(&query, &filter, personal).await {
-                Ok(found) if !found.is_empty() => found,
-                _ => {
+                Ok(found) if has_matching(&found) => found,
+                first => {
                     let auth = self.auth_headers().await.unwrap_or_default();
-                    self.remote
-                        .search_filtered(&query, &filter, auth)
-                        .await?
+                    if !auth.is_empty() {
+                        match self.remote.search_filtered(&query, &filter, auth).await {
+                            Ok(found) if !found.items.is_empty() => found,
+                            _ => first?,
+                        }
+                    } else {
+                        first?
+                    }
                 }
             }
         } else {
@@ -2139,7 +2182,14 @@ impl Youtube {
                 .search_filtered(&query, &filter, auth)
                 .await?
         };
-        Ok(json!({"query": query, "items": items}))
+        Ok(json!({
+            "query": query,
+            "items": page.items,
+            "continuation": page.continuation,
+            "chips": page.chips,
+            "correction": page.correction,
+            "blurred": page.blurred
+        }))
     }
 }
 

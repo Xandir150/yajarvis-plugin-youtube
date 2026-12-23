@@ -58,6 +58,10 @@ pub struct Playlist {
     )]
     pub thumb: String,
 }
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchItem {
     pub kind: String,
@@ -102,6 +106,47 @@ pub struct SearchItem {
         skip_serializing_if = "String::is_empty"
     )]
     pub thumb: String,
+    #[serde(
+        rename = "Description",
+        alias = "description",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_short: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchChip {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub params: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub continuation: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchCorrection {
+    pub kind: String,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub original: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub items: Vec<SearchItem>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub continuation: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chips: Vec<SearchChip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<SearchCorrection>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blurred: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,9 +156,18 @@ pub struct SearchFilter {
     pub date: String,
     pub duration: String,
     pub live: bool,
+    pub hd: bool,
+    pub subtitles: bool,
+    pub raw_params: String,
+    pub continuation: String,
 }
 
 pub(crate) fn encode_search_params(f: &SearchFilter) -> Option<String> {
+    let raw = f.raw_params.trim();
+    if !raw.is_empty() {
+        return Some(raw.to_string());
+    }
+
     let mut buf = Vec::new();
     let sort_code = match f.sort.as_str() {
         "rating" => Some(1u8),
@@ -141,6 +195,7 @@ pub(crate) fn encode_search_params(f: &SearchFilter) -> Option<String> {
     if let Some(type_code) = match f.kind.as_str() {
         "video" => Some(1u8),
         "playlist" => Some(3u8),
+        "shorts" => Some(9u8),
         _ => None,
     } {
         sub.push(0x10);
@@ -155,6 +210,14 @@ pub(crate) fn encode_search_params(f: &SearchFilter) -> Option<String> {
         } {
             sub.push(0x18);
             sub.push(dur_code);
+        }
+        if f.hd {
+            sub.push(0x20);
+            sub.push(1u8);
+        }
+        if f.subtitles {
+            sub.push(0x28);
+            sub.push(1u8);
         }
         if f.live {
             sub.push(0x40);
@@ -345,13 +408,18 @@ impl Remote {
                 return Ok(result);
             }
         }
-        let ytm_body = json!({"context":{"client":web_remix()},"query":query});
-        if let Ok(data) = post_music(&client, "search", &ytm_body, web_headers).await {
-            let mut result = vec![];
-            organic(&data["contents"], &mut result, &mut HashSet::new(), 0);
-            if !result.is_empty() {
-                promote_studio_audio(query, &mut result);
-                return Ok(result);
+        for params in [None, Some("EgWKAQIQAWoKEAkQChAFEAMQBA==")] {
+            let mut ytm_body = json!({"context":{"client":web_remix()},"query":query});
+            if let Some(p) = params {
+                ytm_body["params"] = p.into();
+            }
+            if let Ok(data) = post_music(&client, "search", &ytm_body, HeaderMap::new()).await {
+                let mut result = vec![];
+                organic(&data["contents"], &mut result, &mut HashSet::new(), 0);
+                if !result.is_empty() {
+                    promote_studio_audio(query, &mut result);
+                    return Ok(result);
+                }
             }
         }
         let visitor = self.cached_visitor().unwrap_or_default();
@@ -368,29 +436,75 @@ impl Remote {
         Ok(vec![])
     }
 
+    pub async fn suggest(&self, query: &str) -> Result<Vec<String>, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self.host.client().await?;
+        let response = client
+            .get("https://suggestqueries-clients6.youtube.com/complete/search")
+            .query(&[
+                ("client", "youtube"),
+                ("ds", "yt"),
+                ("hl", "ru"),
+                ("gl", "RU"),
+                ("q", trimmed),
+            ])
+            .header("User-Agent", WEB_AGENT)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .map_err(|_| "Нет соединения с YouTube")?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|_| format!("YouTube suggest ответил {status}"))?;
+        Ok(parse_youtube_suggestions(&body))
+    }
+
     pub async fn search_filtered(
         &self,
         query: &str,
         filter: &SearchFilter,
         headers: HeaderMap,
-    ) -> Result<Vec<SearchItem>, String> {
+    ) -> Result<SearchPage, String> {
         let bearer = has_bearer(&headers);
         let web_headers = if bearer { HeaderMap::new() } else { headers.clone() };
+        let client = self.host.client().await?;
+
+        let cont = filter.continuation.trim();
+        if !cont.is_empty() {
+            let body = json!({"context": {"client": web()}, "continuation": cont});
+            let data = post(&client, "search", WEB_AGENT, &body, web_headers).await?;
+            self.note_visitor(&data);
+            return Ok(parse_search_page(&data, &filter.kind));
+        }
+
         let params = encode_search_params(filter);
         let mut body = json!({"context":{"client":web()},"query":query});
         if let Some(ref p) = params {
             body["params"] = p.clone().into();
         }
-        let client = self.host.client().await?;
         let data = post(&client, "search", WEB_AGENT, &body, web_headers.clone()).await?;
         self.note_visitor(&data);
-        let section = &data["contents"]["twoColumnSearchResultsRenderer"]["primaryContents"]
-            ["sectionListRenderer"]["contents"];
-        let mut items = Vec::new();
-        parse_search_items(section, &filter.kind, &mut items, &mut HashSet::new(), 0);
-        if !items.is_empty() {
-            return Ok(items);
+        let mut page = parse_search_page(&data, &filter.kind);
+
+        let has_video = page.items.iter().any(|item| item.kind == "video");
+        let need_fallback = if filter.kind == "playlist" {
+            page.items.is_empty() && filter.raw_params.trim().is_empty()
+        } else {
+            !has_video && filter.raw_params.trim().is_empty()
+        };
+        if !need_fallback {
+            return Ok(page);
         }
+
+        let saved_playlists = std::mem::take(&mut page.items);
+        let mut fallback_items = Vec::new();
+        let mut fallback_cont = String::new();
+
         if bearer {
             for use_params in [true, false] {
                 if !use_params && params.is_none() {
@@ -402,31 +516,92 @@ impl Remote {
                 }
                 if let Ok(tv_data) = self.post_client("search", tv_body, headers.clone()).await {
                     self.note_visitor(&tv_data);
-                    parse_search_items(&tv_data["contents"], &filter.kind, &mut items, &mut HashSet::new(), 0);
-                    if !items.is_empty() {
-                        return Ok(items);
+                    let tv_page = parse_search_page(&tv_data, &filter.kind);
+                    let tv_ok = if filter.kind == "playlist" {
+                        !tv_page.items.is_empty()
+                    } else {
+                        tv_page.items.iter().any(|i| i.kind == "video")
+                    };
+                    if tv_ok || (fallback_items.is_empty() && !tv_page.items.is_empty()) {
+                        fallback_items = tv_page.items;
+                        fallback_cont = tv_page.continuation;
+                    }
+                    if tv_ok {
+                        break;
                     }
                 }
             }
         }
-        if !filter.live {
-            let ytm_body = json!({"context":{"client":web_remix()},"query":query});
-            if let Ok(ytm_data) = post_music(&client, "search", &ytm_body, web_headers).await {
-                parse_search_items(&ytm_data["contents"], &filter.kind, &mut items, &mut HashSet::new(), 0);
-                if !items.is_empty() {
-                    return Ok(items);
+
+        let still_missing_video = if filter.kind == "playlist" {
+            fallback_items.is_empty()
+        } else {
+            !fallback_items.iter().any(|i| i.kind == "video")
+        };
+        if still_missing_video && !filter.live {
+            let ytm_params_list: &[Option<&str>] = if filter.kind == "playlist" {
+                &[None]
+            } else if filter.kind == "shorts" {
+                &[None]
+            } else {
+                // YTM Videos tab ("EgWKAQIQAWoKEAkQChAFEAMQBA==") yields exact YouTube videos even for age-gated queries.
+                &[Some("EgWKAQIQAWoKEAkQChAFEAMQBA=="), None]
+            };
+            for ytm_params in ytm_params_list {
+                let mut ytm_body = json!({"context":{"client":web_remix()},"query":query});
+                if let Some(p) = ytm_params {
+                    ytm_body["params"] = (*p).into();
+                }
+                if let Ok(ytm_data) = post_music(&client, "search", &ytm_body, HeaderMap::new()).await {
+                    let ytm_page = parse_search_page(&ytm_data, &filter.kind);
+                    let ytm_ok = if filter.kind == "playlist" {
+                        !ytm_page.items.is_empty()
+                    } else {
+                        ytm_page.items.iter().any(|i| i.kind == "video")
+                    };
+                    if ytm_ok {
+                        fallback_items = ytm_page.items;
+                        break;
+                    }
                 }
             }
-            if filter.kind != "playlist" {
+            let still_missing = if filter.kind == "playlist" {
+                fallback_items.is_empty()
+            } else {
+                !fallback_items.iter().any(|i| i.kind == "video")
+            };
+            if still_missing && filter.kind != "playlist" {
                 let visitor = self.cached_visitor().unwrap_or_default();
                 let vr_body = json!({"context":{"client":vr_client(&visitor)},"query":query});
                 if let Ok(vr_data) = post(&client, "search", VR_AGENT, &vr_body, HeaderMap::new()).await {
                     self.note_visitor(&vr_data);
-                    parse_search_items(&vr_data["contents"], &filter.kind, &mut items, &mut HashSet::new(), 0);
+                    let vr_page = parse_search_page(&vr_data, &filter.kind);
+                    if !vr_page.items.is_empty() {
+                        fallback_items = vr_page.items;
+                    }
                 }
             }
         }
-        Ok(items)
+
+        if !fallback_items.is_empty() {
+            let mut merged = fallback_items;
+            let mut seen: HashSet<String> = merged
+                .iter()
+                .map(|i| format!("{}:{}", i.kind, i.id))
+                .collect();
+            for item in saved_playlists {
+                if seen.insert(format!("{}:{}", item.kind, item.id)) {
+                    merged.push(item);
+                }
+            }
+            page.items = merged;
+            if !fallback_cont.is_empty() {
+                page.continuation = fallback_cont;
+            }
+        } else {
+            page.items = saved_playlists;
+        }
+        Ok(page)
     }
 
     pub async fn oembed(&self, id: &str) -> Result<Track, String> {
@@ -1062,6 +1237,14 @@ async fn post_music(
     mut headers: HeaderMap,
 ) -> Result<Value, String> {
     strip_bearer(&mut headers);
+    headers.remove(reqwest::header::ORIGIN);
+    headers.remove("X-Origin");
+    headers.remove("X-YouTube-Client-Name");
+    headers.remove("X-YouTube-Client-Version");
+    if headers.get(reqwest::header::AUTHORIZATION).is_some_and(|v| v.as_bytes().starts_with(b"SAPISIDHASH")) {
+        headers.remove(reqwest::header::AUTHORIZATION);
+        headers.remove(reqwest::header::COOKIE);
+    }
     let response = client
         .post(format!(
             "https://music.youtube.com/youtubei/v1/{path}?prettyPrint=false"
@@ -1483,8 +1666,9 @@ fn parse_ytm_meta_runs(v: &Value) -> (String, String, String) {
     (author, duration, views)
 }
 
-fn ytm_card_item(item: &Value) -> Option<SearchItem> {
-    if shorts_metadata(item, 0) {
+fn ytm_card_item(item: &Value, filter_shorts: bool) -> Option<SearchItem> {
+    let is_short = shorts_metadata(item, 0);
+    if filter_shorts && is_short {
         return None;
     }
     let id = item["title"]["runs"][0]["navigationEndpoint"]["watchEndpoint"]["videoId"]
@@ -1496,7 +1680,8 @@ fn ytm_card_item(item: &Value) -> Option<SearchItem> {
         return None;
     }
     let (author, duration, views) = parse_ytm_meta_runs(&item["subtitle"]);
-    if shorts_label(&title, &author) {
+    let is_short = is_short || shorts_label(&title, &author);
+    if filter_shorts && is_short {
         return None;
     }
     let mut thumb = thumb_url(item);
@@ -1513,10 +1698,17 @@ fn ytm_card_item(item: &Value) -> Option<SearchItem> {
         published: String::new(),
         count: String::new(),
         thumb,
+        description: String::new(),
+        is_short,
     })
 }
 
-fn ytm_list_item(item: &Value, allow_video: bool, allow_playlist: bool) -> Option<SearchItem> {
+fn ytm_list_item(
+    item: &Value,
+    allow_video: bool,
+    allow_playlist: bool,
+    filter_shorts: bool,
+) -> Option<SearchItem> {
     let cols = item["flexColumns"].as_array()?;
     let col0_text = &cols.first()?["musicResponsiveListItemFlexColumnRenderer"]["text"];
     let title = label(col0_text);
@@ -1546,7 +1738,11 @@ fn ytm_list_item(item: &Value, allow_video: bool, allow_playlist: bool) -> Optio
         .or_else(|| find(&item["overlay"], "watchEndpoint", 0).and_then(|node| node["videoId"].as_str()))
         .or_else(|| find(col0_text, "watchEndpoint", 0).and_then(|node| node["videoId"].as_str()));
     if let Some(id) = video_id.filter(|id| valid_id(id)) {
-        if !allow_video || shorts_metadata(item, 0) || shorts_label(&title, &author) {
+        if !allow_video {
+            return None;
+        }
+        let is_short = shorts_metadata(item, 0) || shorts_label(&title, &author);
+        if filter_shorts && is_short {
             return None;
         }
         let mut thumb = thumb_url(item);
@@ -1563,6 +1759,8 @@ fn ytm_list_item(item: &Value, allow_video: bool, allow_playlist: bool) -> Optio
             published: String::new(),
             count: String::new(),
             thumb,
+            description: String::new(),
+            is_short,
         });
     }
     if allow_playlist {
@@ -1585,6 +1783,7 @@ fn ytm_list_item(item: &Value, allow_video: bool, allow_playlist: bool) -> Optio
                 published: String::new(),
                 count: String::new(),
                 thumb: thumb_url(item),
+                ..Default::default()
             });
         }
     }
@@ -1617,7 +1816,7 @@ pub(crate) fn organic_limit(
         }
         Value::Object(_) => {
             if let Some(card) = value.get("musicCardShelfRenderer") {
-                if let Some(item) = ytm_card_item(card)
+                if let Some(item) = ytm_card_item(card, true)
                     && seen.insert(item.id.clone())
                 {
                     out.push(Track {
@@ -1632,7 +1831,7 @@ pub(crate) fn organic_limit(
                 return;
             }
             if let Some(row) = value.get("musicResponsiveListItemRenderer") {
-                if let Some(item) = ytm_list_item(row, true, false)
+                if let Some(item) = ytm_list_item(row, true, false, true)
                     && seen.insert(item.id.clone())
                 {
                     out.push(Track {
@@ -1990,6 +2189,93 @@ fn has_live_badge(item: &Value) -> bool {
         })
 }
 
+fn extract_video_description(video: &Value) -> String {
+    if let Some(snippets) = video["detailedMetadataSnippets"].as_array() {
+        for entry in snippets {
+            let s = label(&entry["snippetText"]);
+            if !s.trim().is_empty() {
+                return s.trim().to_string();
+            }
+        }
+    }
+    label(&video["descriptionSnippet"]).trim().to_string()
+}
+
+fn overlay_time_text(video: &Value) -> String {
+    video["thumbnailOverlays"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|o| {
+            let s = label(&o["thumbnailOverlayTimeStatusRenderer"]["text"]);
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("SHORTS") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn parse_shorts_lockup(shorts: &Value) -> Option<SearchItem> {
+    let raw_id = shorts["onTap"]["innertubeCommand"]["reelWatchEndpoint"]["videoId"]
+        .as_str()
+        .or_else(|| {
+            find(shorts, "reelWatchEndpoint", 0).and_then(|node| node["videoId"].as_str())
+        })
+        .or_else(|| {
+            shorts["entityId"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("shorts-shelf-item-"))
+        })?;
+    if !valid_id(raw_id) {
+        return None;
+    }
+    let mut title = text_label(&shorts["overlayMetadata"]["primaryText"]);
+    if title.is_empty() {
+        title = text_label(&shorts["headline"]);
+    }
+    if title.is_empty() {
+        title = shorts["accessibilityText"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+    }
+    if title.is_empty() {
+        return None;
+    }
+    let secondary = shorts["overlayMetadata"]["secondRow"]["metadataParts"]
+        .as_array()
+        .and_then(|parts| parts.first())
+        .map(|p| text_label(&p["text"]))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| text_label(&shorts["overlayMetadata"]["secondaryText"]));
+    let (views, published) = if let Some((left, right)) = secondary.split_once('·') {
+        (left.trim().to_string(), right.trim().to_string())
+    } else {
+        (secondary.trim().to_string(), String::new())
+    };
+    let mut thumb = thumb_url(shorts);
+    if thumb.is_empty() {
+        thumb = format!("https://i.ytimg.com/vi/{raw_id}/mqdefault.jpg");
+    }
+    Some(SearchItem {
+        kind: "video".into(),
+        id: raw_id.into(),
+        title,
+        author: String::new(),
+        duration: "Shorts".into(),
+        views,
+        published,
+        count: String::new(),
+        thumb,
+        description: String::new(),
+        is_short: true,
+    })
+}
+
 pub(crate) fn parse_search_items(
     value: &Value,
     want_kind: &str,
@@ -1997,11 +2283,12 @@ pub(crate) fn parse_search_items(
     seen: &mut HashSet<String>,
     depth: u8,
 ) {
-    if out.len() >= 30 || depth >= 16 {
+    if out.len() >= 50 || depth >= 24 {
         return;
     }
+    let only_shorts = want_kind == "shorts";
     let allow_video = want_kind != "playlist";
-    let allow_playlist = want_kind == "playlist" || want_kind == "all";
+    let allow_playlist = matches!(want_kind, "playlist" | "all");
     match value {
         Value::Array(list) => {
             for item in list {
@@ -2011,7 +2298,8 @@ pub(crate) fn parse_search_items(
         Value::Object(map) => {
             if let Some(card) = map.get("musicCardShelfRenderer") {
                 if allow_video
-                    && let Some(item) = ytm_card_item(card)
+                    && !only_shorts
+                    && let Some(item) = ytm_card_item(card, false)
                     && seen.insert(format!("video:{}", item.id))
                 {
                     out.push(item);
@@ -2022,7 +2310,8 @@ pub(crate) fn parse_search_items(
                 return;
             }
             if let Some(row) = map.get("musicResponsiveListItemRenderer") {
-                if let Some(item) = ytm_list_item(row, allow_video, allow_playlist) {
+                if let Some(item) = ytm_list_item(row, allow_video && !only_shorts, allow_playlist, false)
+                {
                     let key = format!("{}:{}", item.kind, item.id);
                     if seen.insert(key) {
                         out.push(item);
@@ -2030,34 +2319,24 @@ pub(crate) fn parse_search_items(
                 }
                 return;
             }
-            if let Some(video) = map
-                .get("videoRenderer")
-                .or_else(|| map.get("compactVideoRenderer"))
-            {
-                if allow_video && !shorts_metadata(video, 0) {
-                    let id = video["videoId"].as_str().unwrap_or("");
-                    let title = label(&video["title"]);
+            if let Some(shorts) = map.get("shortsLockupViewModel") {
+                if allow_video
+                    && let Some(item) = parse_shorts_lockup(shorts)
+                    && seen.insert(format!("video:{}", item.id))
+                {
+                    out.push(item);
+                }
+                return;
+            }
+            if let Some(reel) = map.get("reelItemRenderer") {
+                if allow_video {
+                    let id = reel["videoId"].as_str().unwrap_or("");
+                    let title = text_label(&reel["headline"]);
                     if valid_id(id)
                         && !title.is_empty()
                         && seen.insert(format!("video:{id}"))
                     {
-                        let author = ["shortBylineText", "ownerText", "longBylineText"]
-                            .into_iter()
-                            .map(|k| label(&video[k]))
-                            .find(|s| !s.is_empty())
-                            .unwrap_or_default();
-                        if shorts_label(&title, &author) { return; }
-                        let mut duration = label(&video["lengthText"]);
-                        if duration.is_empty() && has_live_badge(video) {
-                            duration = "Эфир".into();
-                        }
-                        let views = ["shortViewCountText", "viewCountText"]
-                            .into_iter()
-                            .map(|k| label(&video[k]))
-                            .find(|s| !s.is_empty())
-                            .unwrap_or_default();
-                        let published = label(&video["publishedTimeText"]);
-                        let mut thumb = thumb_url(video);
+                        let mut thumb = thumb_url(reel);
                         if thumb.is_empty() {
                             thumb = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
                         }
@@ -2065,13 +2344,76 @@ pub(crate) fn parse_search_items(
                             kind: "video".into(),
                             id: id.into(),
                             title,
-                            author,
-                            duration,
-                            views,
-                            published,
+                            author: String::new(),
+                            duration: "Shorts".into(),
+                            views: label(&reel["viewCountText"]),
+                            published: String::new(),
                             count: String::new(),
                             thumb,
+                            description: String::new(),
+                            is_short: true,
                         });
+                    }
+                }
+                return;
+            }
+            if let Some(video) = map
+                .get("videoRenderer")
+                .or_else(|| map.get("compactVideoRenderer"))
+                .or_else(|| map.get("gridVideoRenderer"))
+                .or_else(|| map.get("videoWithContextRenderer"))
+                .or_else(|| map.get("playlistVideoRenderer"))
+            {
+                if allow_video {
+                    let id = video["videoId"].as_str().unwrap_or("");
+                    let title = text_label(&video["title"]);
+                    if valid_id(id) && !title.is_empty() {
+                        let author = ["shortBylineText", "ownerText", "longBylineText"]
+                            .into_iter()
+                            .map(|k| label(&video[k]))
+                            .find(|s| !s.is_empty())
+                            .unwrap_or_default();
+                        let is_short =
+                            shorts_metadata(video, 0) || shorts_label(&title, &author);
+                        if only_shorts && !is_short {
+                            return;
+                        }
+                        if seen.insert(format!("video:{id}")) {
+                            let mut duration = label(&video["lengthText"]);
+                            if duration.is_empty() {
+                                duration = overlay_time_text(video);
+                            }
+                            if duration.is_empty() {
+                                if is_short {
+                                    duration = "Shorts".into();
+                                } else if has_live_badge(video) {
+                                    duration = "Эфир".into();
+                                }
+                            }
+                            let views = ["shortViewCountText", "viewCountText"]
+                                .into_iter()
+                                .map(|k| label(&video[k]))
+                                .find(|s| !s.is_empty())
+                                .unwrap_or_default();
+                            let published = label(&video["publishedTimeText"]);
+                            let mut thumb = thumb_url(video);
+                            if thumb.is_empty() {
+                                thumb = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+                            }
+                            out.push(SearchItem {
+                                kind: "video".into(),
+                                id: id.into(),
+                                title,
+                                author,
+                                duration,
+                                views,
+                                published,
+                                count: String::new(),
+                                thumb,
+                                description: extract_video_description(video),
+                                is_short,
+                            });
+                        }
                     }
                 }
                 return;
@@ -2080,7 +2422,7 @@ pub(crate) fn parse_search_items(
                 if find(tile, "adBadgeViewModel", 0).is_none() {
                     let ctype = tile["contentType"].as_str().unwrap_or("");
                     if ctype == "TILE_CONTENT_TYPE_PLAYLIST" {
-                        if allow_playlist {
+                        if allow_playlist && !only_shorts {
                             let raw_id = tile["onSelectCommand"]["watchEndpoint"]["playlistId"]
                                 .as_str()
                                 .or_else(|| {
@@ -2106,18 +2448,14 @@ pub(crate) fn parse_search_items(
                                     kind: "playlist".into(),
                                     id,
                                     title,
-                                    author: String::new(),
-                                    duration: String::new(),
-                                    views: String::new(),
-                                    published: String::new(),
                                     count,
                                     thumb: thumb_url(tile),
+                                    ..Default::default()
                                 });
                             }
                         }
                     } else if allow_video
                         && matches!(ctype, "" | "TILE_CONTENT_TYPE_VIDEO")
-                        && !shorts_metadata(tile, 0)
                     {
                         let id = find(tile, "watchEndpoint", 0)
                             .and_then(|node| node["videoId"].as_str())
@@ -2128,11 +2466,19 @@ pub(crate) fn parse_search_items(
                         let author = find(tile, "lineItemRenderer", 0)
                             .map(|node| label(&node["text"]))
                             .unwrap_or_default();
+                        let is_short =
+                            shorts_metadata(tile, 0) || shorts_label(&title, &author);
+                        if only_shorts && !is_short {
+                            return;
+                        }
                         if valid_id(id)
                             && !title.is_empty()
-                            && !shorts_label(&title, &author)
                             && seen.insert(format!("video:{id}"))
                         {
+                            let mut duration = overlay_time_text(tile);
+                            if duration.is_empty() && is_short {
+                                duration = "Shorts".into();
+                            }
                             let mut thumb = thumb_url(tile);
                             if thumb.is_empty() {
                                 thumb = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
@@ -2142,60 +2488,59 @@ pub(crate) fn parse_search_items(
                                 id: id.into(),
                                 title,
                                 author,
-                                duration: String::new(),
-                                views: String::new(),
-                                published: String::new(),
-                                count: String::new(),
+                                duration,
                                 thumb,
+                                is_short,
+                                ..Default::default()
                             });
                         }
                     }
                 }
                 return;
             }
-            if let Some(pl) = map.get("playlistRenderer") {
-                if allow_playlist {
-                    let raw_id = pl["playlistId"]
-                        .as_str()
-                        .or_else(|| pl["navigationEndpoint"]["watchEndpoint"]["playlistId"].as_str())
-                        .or_else(|| pl["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str())
-                        .unwrap_or("");
-                    let id = normalize_playlist_id(raw_id).unwrap_or_default();
-                    let title = label(&pl["title"]);
-                    if !id.is_empty()
-                        && !id.starts_with("RD")
-                        && !title.is_empty()
-                        && seen.insert(format!("playlist:{id}"))
-                    {
-                        let author = ["shortBylineText", "longBylineText"]
-                            .into_iter()
-                            .map(|k| label(&pl[k]))
-                            .find(|s| !s.is_empty())
-                            .unwrap_or_default();
-                        let count = ["videoCountShortText", "videoCountText"]
-                            .into_iter()
-                            .map(|k| label(&pl[k]))
-                            .find(|s| !s.is_empty())
-                            .unwrap_or_default();
-                        out.push(SearchItem {
-                            kind: "playlist".into(),
-                            id,
-                            title,
-                            author,
-                            duration: String::new(),
-                            views: String::new(),
-                            published: String::new(),
-                            count,
-                            thumb: thumb_url(pl),
-                        });
+            for key in ["playlistRenderer", "gridPlaylistRenderer", "compactPlaylistRenderer"] {
+                if let Some(pl) = map.get(key) {
+                    if allow_playlist && !only_shorts {
+                        let raw_id = pl["playlistId"]
+                            .as_str()
+                            .or_else(|| pl["navigationEndpoint"]["watchEndpoint"]["playlistId"].as_str())
+                            .or_else(|| pl["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str())
+                            .unwrap_or("");
+                        let id = normalize_playlist_id(raw_id).unwrap_or_default();
+                        let title = text_label(&pl["title"]);
+                        if !id.is_empty()
+                            && !id.starts_with("RD")
+                            && !title.is_empty()
+                            && seen.insert(format!("playlist:{id}"))
+                        {
+                            let author = ["shortBylineText", "longBylineText"]
+                                .into_iter()
+                                .map(|k| label(&pl[k]))
+                                .find(|s| !s.is_empty())
+                                .unwrap_or_default();
+                            let count = ["videoCountShortText", "videoCountText"]
+                                .into_iter()
+                                .map(|k| label(&pl[k]))
+                                .find(|s| !s.is_empty())
+                                .unwrap_or_default();
+                            out.push(SearchItem {
+                                kind: "playlist".into(),
+                                id,
+                                title,
+                                author,
+                                count,
+                                thumb: thumb_url(pl),
+                                ..Default::default()
+                            });
+                        }
                     }
+                    return;
                 }
-                return;
             }
             if let Some(lockup) = map.get("lockupViewModel") {
                 let ctype = lockup["contentType"].as_str().unwrap_or("");
                 let meta = &lockup["metadata"]["lockupMetadataViewModel"];
-                let title = label(&meta["title"]["content"]);
+                let title = text_label(&meta["title"]);
                 let rows = meta["metadata"]["contentMetadataViewModel"]["metadataRows"]
                     .as_array();
                 let mut author = String::new();
@@ -2203,13 +2548,13 @@ pub(crate) fn parse_search_items(
                 let mut published = String::new();
                 if let Some(rows) = rows {
                     if let Some(first) = rows.first() {
-                        author = label(&first["metadataParts"][0]["text"]["content"]);
+                        author = text_label(&first["metadataParts"][0]["text"]);
                     }
                     let mut extra = rows
                         .iter()
                         .skip(1)
                         .flat_map(|r| r["metadataParts"].as_array().into_iter().flatten())
-                        .map(|p| label(&p["text"]["content"]))
+                        .map(|p| text_label(&p["text"]))
                         .filter(|s| !s.is_empty());
                     views = extra.next().unwrap_or_default();
                     published = extra.next().unwrap_or_default();
@@ -2217,8 +2562,55 @@ pub(crate) fn parse_search_items(
                 let badge = find(lockup, "thumbnailBadgeViewModel", 0)
                     .map(|b| label(&b["text"]))
                     .unwrap_or_default();
-                if ctype == "LOCKUP_CONTENT_TYPE_VIDEO" && allow_video {
-                    let id = lockup["contentId"].as_str().unwrap_or("");
+                let tap = &lockup["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"];
+                let watch_vid = tap["watchEndpoint"]["videoId"].as_str();
+                if ctype == "LOCKUP_CONTENT_TYPE_PLAYLIST" {
+                    if allow_playlist && !only_shorts {
+                        let id = [
+                            lockup["contentId"].as_str(),
+                            tap["browseEndpoint"]["browseId"].as_str(),
+                            tap["watchEndpoint"]["playlistId"].as_str(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find_map(normalize_playlist_id)
+                        .unwrap_or_default();
+                        if !id.is_empty()
+                            && !id.starts_with("RD")
+                            && !title.is_empty()
+                            && seen.insert(format!("playlist:{id}"))
+                        {
+                            out.push(SearchItem {
+                                kind: "playlist".into(),
+                                id,
+                                title,
+                                author,
+                                count: badge,
+                                thumb: thumb_url(lockup),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                } else if (ctype == "LOCKUP_CONTENT_TYPE_VIDEO"
+                    || (!matches!(
+                        ctype,
+                        "LOCKUP_CONTENT_TYPE_PLAYLIST"
+                            | "LOCKUP_CONTENT_TYPE_PODCAST"
+                            | "LOCKUP_CONTENT_TYPE_ALBUM"
+                            | "LOCKUP_CONTENT_TYPE_CHANNEL"
+                    ) && (watch_vid.is_some_and(valid_id)
+                        || lockup["contentId"].as_str().is_some_and(valid_id))))
+                    && allow_video
+                {
+                    let id = watch_vid
+                        .filter(|v| valid_id(v))
+                        .or_else(|| lockup["contentId"].as_str().filter(|v| valid_id(v)))
+                        .unwrap_or("");
+                    let is_short =
+                        shorts_metadata(lockup, 0) || shorts_label(&title, &author);
+                    if only_shorts && !is_short {
+                        return;
+                    }
                     if valid_id(id)
                         && !title.is_empty()
                         && seen.insert(format!("video:{id}"))
@@ -2227,81 +2619,224 @@ pub(crate) fn parse_search_items(
                         if thumb.is_empty() {
                             thumb = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
                         }
+                        let duration = if badge.is_empty() && is_short {
+                            "Shorts".into()
+                        } else {
+                            badge
+                        };
                         out.push(SearchItem {
                             kind: "video".into(),
                             id: id.into(),
                             title,
                             author,
-                            duration: badge,
+                            duration,
                             views,
                             published,
-                            count: String::new(),
                             thumb,
-                        });
-                    }
-                } else if ctype == "LOCKUP_CONTENT_TYPE_PLAYLIST" && allow_playlist {
-                    let tap = &lockup["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"];
-                    let id = [
-                        lockup["contentId"].as_str(),
-                        tap["browseEndpoint"]["browseId"].as_str(),
-                        tap["watchEndpoint"]["playlistId"].as_str(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .find_map(normalize_playlist_id)
-                    .unwrap_or_default();
-                    if !id.is_empty()
-                        && !id.starts_with("RD")
-                        && !title.is_empty()
-                        && seen.insert(format!("playlist:{id}"))
-                    {
-                        out.push(SearchItem {
-                            kind: "playlist".into(),
-                            id,
-                            title,
-                            author,
-                            duration: String::new(),
-                            views: String::new(),
-                            published: String::new(),
-                            count: badge,
-                            thumb: thumb_url(lockup),
+                            is_short,
+                            ..Default::default()
                         });
                     }
                 }
                 return;
             }
-            for name in [
-                "contents",
-                "itemSectionRenderer",
-                "sectionListRenderer",
-                "shelfRenderer",
-                "musicShelfRenderer",
-                "musicCardShelfRenderer",
-                "tabbedSearchResultsRenderer",
-                "richItemRenderer",
-                "gridRenderer",
-                "horizontalListRenderer",
-                "richGridRenderer",
-                "richShelfRenderer",
-                "twoColumnSearchResultsRenderer",
-                "primaryContents",
-                "twoColumnBrowseResultsRenderer",
-                "tabs",
-                "tabRenderer",
-                "content",
-                "items",
-                "results",
-                "onResponseReceivedActions",
-                "appendContinuationItemsAction",
-                "continuationItems",
-            ] {
-                if let Some(child) = map.get(name) {
-                    parse_search_items(child, want_kind, out, seen, depth + 1);
+            for (key, child) in map {
+                if matches!(
+                    key.as_str(),
+                    "menu"
+                        | "trackingParams"
+                        | "loggingDirectives"
+                        | "topbar"
+                        | "secondaryContents"
+                        | "adSlotRenderer"
+                        | "promotedSparklesWebRenderer"
+                        | "promotedSparklesTextSearchRenderer"
+                        | "searchPyvRenderer"
+                        | "inlinePlaybackEndpoint"
+                        | "commandMetadata"
+                        | "responseContext"
+                        | "serviceTrackingParams"
+                        | "header"
+                        | "chipBar"
+                        | "searchFilterOptionsDialogRenderer"
+                        | "navigationEndpoint"
+                        | "endpoint"
+                ) {
+                    continue;
                 }
+                parse_search_items(child, want_kind, out, seen, depth + 1);
             }
         }
         _ => {}
     }
+}
+
+fn collect_search_chips(
+    value: &Value,
+    out: &mut Vec<SearchChip>,
+    seen: &mut HashSet<String>,
+    depth: u8,
+) {
+    if out.len() >= 16 || depth >= 16 {
+        return;
+    }
+    match value {
+        Value::Array(list) => {
+            for item in list {
+                collect_search_chips(item, out, seen, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(chip) = map.get("chipCloudChipRenderer") {
+                let chip_label = text_label(&chip["text"]);
+                let params = chip["navigationEndpoint"]["searchEndpoint"]["params"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let continuation = chip["navigationEndpoint"]["continuationCommand"]["token"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let selected = chip["isSelected"] == true;
+                if !chip_label.is_empty()
+                    && (selected || !params.is_empty() || !continuation.is_empty())
+                    && seen.insert(chip_label.to_lowercase())
+                {
+                    out.push(SearchChip {
+                        label: chip_label,
+                        params,
+                        continuation,
+                        selected,
+                    });
+                }
+                return;
+            }
+            for (key, child) in map {
+                if matches!(
+                    key.as_str(),
+                    "menu" | "trackingParams" | "loggingDirectives" | "responseContext"
+                ) {
+                    continue;
+                }
+                collect_search_chips(child, out, seen, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_search_correction(value: &Value) -> Option<SearchCorrection> {
+    if let Some(r) = find(value, "showingResultsForRenderer", 0) {
+        let query = text_label(&r["correctedQuery"]);
+        if !query.trim().is_empty() {
+            return Some(SearchCorrection {
+                kind: "showing_results_for".into(),
+                query: query.trim().to_string(),
+                original: text_label(&r["originalQuery"]).trim().to_string(),
+            });
+        }
+    }
+    if let Some(r) = find(value, "didYouMeanRenderer", 0) {
+        let query = text_label(&r["correctedQuery"]);
+        if !query.trim().is_empty() {
+            return Some(SearchCorrection {
+                kind: "did_you_mean".into(),
+                query: query.trim().to_string(),
+                original: String::new(),
+            });
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_search_page(data: &Value, want_kind: &str) -> SearchPage {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let has_envelope = data.get("contents").is_some()
+        || data.get("onResponseReceivedCommands").is_some()
+        || data.get("onResponseReceivedActions").is_some();
+
+    let mut continuation = String::new();
+    let roots: Vec<&Value> = if has_envelope {
+        [
+            data.get("contents"),
+            data.get("onResponseReceivedCommands"),
+            data.get("onResponseReceivedActions"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        vec![data]
+    };
+
+    for root in &roots {
+        parse_search_items(root, want_kind, &mut items, &mut seen, 0);
+        if continuation.is_empty()
+            && let Some(tok) = continuation_token(root)
+        {
+            continuation = tok;
+        }
+    }
+
+    let mut chips = Vec::new();
+    let mut seen_chips = HashSet::new();
+    if let Some(hdr) = data.get("header") {
+        collect_search_chips(hdr, &mut chips, &mut seen_chips, 0);
+    }
+    for root in &roots {
+        collect_search_chips(root, &mut chips, &mut seen_chips, 0);
+    }
+
+    let blurred = chips.iter().any(|c| {
+        let lower = c.label.to_lowercase();
+        (c.selected && lower.contains("размыт") && !lower.contains("без"))
+            || lower.contains("без размыт")
+            || lower.contains("unblur")
+            || (c.selected && lower.contains("blurred") && !lower.contains("unblur"))
+    });
+
+    let correction = roots.iter().find_map(|r| parse_search_correction(r));
+
+    SearchPage {
+        items,
+        continuation,
+        chips,
+        correction,
+        blurred,
+    }
+}
+
+pub(crate) fn parse_youtube_suggestions(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let Some(start) = trimmed.find('[') else {
+        return Vec::new();
+    };
+    let Some(end) = trimmed.rfind(']') else {
+        return Vec::new();
+    };
+    if end <= start {
+        return Vec::new();
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&trimmed[start..=end]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in parsed[1].as_array().into_iter().flatten() {
+        let Some(text) = entry[0].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if seen.insert(text.to_lowercase()) {
+            out.push(text.to_string());
+            if out.len() >= 10 {
+                break;
+            }
+        }
+    }
+    out
 }
 pub fn normalize_playlist_id(raw: &str) -> Option<String> {
     let s = raw.trim();
@@ -3069,6 +3604,7 @@ mod tests {
             date: date.into(),
             duration: duration.into(),
             live,
+            ..Default::default()
         };
         assert_eq!(encode_search_params(&f("all", "relevance", "", "", false)), None);
         assert_eq!(
@@ -3076,8 +3612,37 @@ mod tests {
             Some("EgIQAQ==")
         );
         assert_eq!(
+            encode_search_params(&f("shorts", "relevance", "", "", false)).as_deref(),
+            Some("EgIQCQ==")
+        );
+        assert_eq!(
             encode_search_params(&f("playlist", "relevance", "", "", false)).as_deref(),
             Some("EgIQAw==")
+        );
+        assert_eq!(
+            encode_search_params(&SearchFilter {
+                hd: true,
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("EgIgAQ==")
+        );
+        assert_eq!(
+            encode_search_params(&SearchFilter {
+                subtitles: true,
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("EgIoAQ==")
+        );
+        assert_eq!(
+            encode_search_params(&SearchFilter {
+                kind: "video".into(),
+                raw_params: "CHIP_RAW_PARAM".into(),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("CHIP_RAW_PARAM")
         );
         assert_eq!(
             encode_search_params(&f("all", "date", "", "", false)).as_deref(),
@@ -3415,13 +3980,15 @@ mod tests {
 
         let mut all = Vec::new();
         parse_search_items(&ytm["contents"], "all", &mut all, &mut HashSet::new(), 0);
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 4);
         assert_eq!(all[0].duration, "4:39");
         assert_eq!(all[0].thumb, "https://yt3.googleusercontent.com/cover1=w120-h120");
         assert_eq!(all[1].views, "283 тыс. просмотров");
         assert_eq!(all[1].duration, "2:05");
-        assert_eq!(all[2].kind, "playlist");
-        assert_eq!(all[2].id, "PL_ytm_mix");
+        assert_eq!(all[2].id, "Short123456");
+        assert!(all[2].is_short);
+        assert_eq!(all[3].kind, "playlist");
+        assert_eq!(all[3].id, "PL_ytm_mix");
 
         let tv_and_vr = json!({
             "contents": [
@@ -3458,5 +4025,199 @@ mod tests {
         let gated = json!({"contents": {"twoColumnSearchResultsRenderer": {"primaryContents": {"sectionListRenderer": {"contents": [{"itemSectionRenderer": {"contents": [{"backgroundPromoRenderer": {"title": {"runs": [{"text": "Подтвердите свой возраст"}]}}}]}}]}}}}});
         assert!(is_age_gated_search(&gated));
         assert!(!is_age_gated_search(&ytm));
+    }
+
+    #[test]
+    fn parses_one_to_one_youtube_search_page_chips_shorts_typos_and_suggest() {
+        let page_json = json!({
+            "header": {
+                "searchHeaderRenderer": {
+                    "chipBar": {
+                        "chipCloudRenderer": {
+                            "chips": [
+                                {"chipCloudChipRenderer": {"text": {"simpleText": "С размытием"}, "isSelected": true}},
+                                {"chipCloudChipRenderer": {"text": {"simpleText": "Без размытия"}, "isSelected": false, "navigationEndpoint": {"continuationCommand": {"token": "UNBLUR_TOK"}}}},
+                                {"chipCloudChipRenderer": {"text": {"simpleText": "Видео"}, "isSelected": false, "navigationEndpoint": {"searchEndpoint": {"params": "EgIQAQ=="}}}}
+                            ]
+                        }
+                    }
+                }
+            },
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "itemSectionRenderer": {
+                                        "contents": [
+                                            {
+                                                "showingResultsForRenderer": {
+                                                    "correctedQuery": {"runs": [{"text": "моргенштерн", "italics": true}]},
+                                                    "originalQuery": {"simpleText": "моргенштрен"}
+                                                }
+                                            },
+                                            {
+                                                "shelfRenderer": {
+                                                    "content": {
+                                                        "verticalListRenderer": {
+                                                            "items": [{
+                                                                "expandedShelfContentsRenderer": {
+                                                                    "items": [{
+                                                                        "gridVideoRenderer": {
+                                                                            "videoId": "gridVid1234",
+                                                                            "title": {"simpleText": "Grid Result"},
+                                                                            "shortBylineText": {"simpleText": "Channel A"},
+                                                                            "lengthText": {"simpleText": "1:02"}
+                                                                        }
+                                                                    }]
+                                                                }
+                                                            }]
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "gridShelfViewModel": {
+                                                    "contents": [{
+                                                        "shortsLockupViewModel": {
+                                                            "entityId": "shorts-shelf-item-shrtVid1234",
+                                                            "onTap": {"innertubeCommand": {"reelWatchEndpoint": {"videoId": "shrtVid1234"}}},
+                                                            "overlayMetadata": {
+                                                                "primaryText": {"content": "Короткий ролик"},
+                                                                "secondRow": {"metadataParts": [{"text": {"content": "12 тыс. просмотров · 1 день назад"}}]}
+                                                            }
+                                                        }
+                                                    }]
+                                                }
+                                            },
+                                            {
+                                                "videoWithContextRenderer": {
+                                                    "videoId": "ctxVid12345",
+                                                    "headline": {"simpleText": ""},
+                                                    "title": {"runs": [{"text": "Mobile Web Video"}]},
+                                                    "shortBylineText": {"runs": [{"text": "Author M"}]},
+                                                    "lengthText": {"simpleText": "0:21"}
+                                                }
+                                            }
+                                        ]
+                                    }
+                                },
+                                {
+                                    "continuationItemRenderer": {
+                                        "continuationEndpoint": {"continuationCommand": {"token": "PAGE_2_TOKEN"}}
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let page = parse_search_page(&page_json, "all");
+        assert!(page.blurred);
+        assert_eq!(page.continuation, "PAGE_2_TOKEN");
+        assert_eq!(page.chips.len(), 3);
+        assert_eq!(page.chips[1].label, "Без размытия");
+        assert_eq!(page.chips[1].continuation, "UNBLUR_TOK");
+        assert_eq!(page.chips[2].params, "EgIQAQ==");
+        let corr = page.correction.as_ref().unwrap();
+        assert_eq!(corr.kind, "showing_results_for");
+        assert_eq!(corr.query, "моргенштерн");
+        assert_eq!(corr.original, "моргенштрен");
+
+        assert_eq!(page.items.len(), 3);
+        assert_eq!(page.items[0].id, "gridVid1234");
+        assert_eq!(page.items[0].duration, "1:02");
+        assert_eq!(page.items[1].id, "shrtVid1234");
+        assert!(page.items[1].is_short);
+        assert_eq!(page.items[1].duration, "Shorts");
+        assert_eq!(page.items[1].views, "12 тыс. просмотров");
+        assert_eq!(page.items[1].published, "1 день назад");
+        assert_eq!(page.items[2].id, "ctxVid12345");
+
+        let shorts_only = parse_search_page(&page_json, "shorts");
+        assert_eq!(shorts_only.items.len(), 1);
+        assert_eq!(shorts_only.items[0].id, "shrtVid1234");
+
+        let did_you_mean = json!({
+            "onResponseReceivedCommands": [{
+                "reloadContinuationItemsCommand": {
+                    "continuationItems": [
+                        {"didYouMeanRenderer": {"correctedQuery": {"runs": [{"text": "правильный запрос"}]}}},
+                        {"lockupViewModel": {
+                            "contentId": "lkpVid12345",
+                            "metadata": {"lockupMetadataViewModel": {"title": {"content": "Reloaded Video"}}},
+                            "rendererContext": {"commandContext": {"onTap": {"innertubeCommand": {"watchEndpoint": {"videoId": "lkpVid12345"}}}}}
+                        }},
+                        {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "PAGE_3_TOK"}}}}
+                    ]
+                }
+            }]
+        });
+        let reloaded = parse_search_page(&did_you_mean, "video");
+        assert_eq!(reloaded.items.len(), 1);
+        assert_eq!(reloaded.items[0].id, "lkpVid12345");
+        assert_eq!(reloaded.continuation, "PAGE_3_TOK");
+        assert_eq!(reloaded.correction.unwrap().kind, "did_you_mean");
+
+        let jsonp = r#"window.google.ac.h(["зима",[["зима в сердце",0,[512]],["зима в сердце караоке",0,[]],["зима в сердце",0,[]]]])"#;
+        assert_eq!(
+            parse_youtube_suggestions(jsonp),
+            vec!["зима в сердце", "зима в сердце караоке"]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live YouTube search verification"]
+    async fn live_search_sensitive_query_and_pagination_and_suggest() {
+        let dir = std::env::temp_dir().join("jarvis-yt-live-search-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let host = Arc::new(Host::new(Arc::new(|_, _| Box::pin(async { Ok(json!({})) })), dir));
+        let remote = Remote::new(host);
+
+        // Keep individual search reports out of the public test fixtures.
+        // YouTube results depend on region and change over time.
+        let query = std::env::var("YAJARVIS_YT_TEST_QUERY").unwrap_or_else(|_| "lofi radio".into());
+        let page = remote
+            .search_filtered(
+                &query,
+                &SearchFilter { kind: "all".into(), ..Default::default() },
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+        assert!(page.items.iter().any(|item| item.kind == "video"));
+        if let Ok(expected) = std::env::var("YAJARVIS_YT_TEST_IDS") {
+            for id in expected.split_whitespace() {
+                assert!(page.items.iter().any(|item| item.id == id), "missing expected video");
+            }
+        }
+
+        let normal = remote
+            .search_filtered(
+                "lofi hip hop",
+                &SearchFilter { kind: "video".into(), ..Default::default() },
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!normal.items.is_empty());
+        assert!(!normal.continuation.is_empty());
+        assert!(!normal.chips.is_empty());
+
+        let page2 = remote
+            .search_filtered(
+                "lofi hip hop",
+                &SearchFilter { kind: "video".into(), continuation: normal.continuation, ..Default::default() },
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!page2.items.is_empty());
+
+        let sugg = remote.suggest("зима в сердце").await.unwrap();
+        assert!(!sugg.is_empty());
     }
 }
