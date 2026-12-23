@@ -2,7 +2,7 @@
   "id": "youtube",
   "name": "YouTube",
   "version": "1.1.14",
-  "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты и вход в аккаунт.",
+  "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты, вход в аккаунт и пропуск рекламы через SponsorBlock.",
   "kind": "rust",
   "main": "plugin",
   "api": 1,
@@ -13,5 +13,111 @@
   ],
   "author": "YaJarvis",
   "min_core": "0.10.0",
-  "homepage": "https://github.com/newfpv/yajarvis-plugin-youtube"
+  "homepage": "https://github.com/newfpv/yajarvis-plugin-youtube",
+  "settings": [
+    {
+      "key": "sb_enabled",
+      "label": "Включить SponsorBlock",
+      "type": "bool",
+      "hint": "Загружать разметку сегментов по SHA-256 префиксу videoID и пропускать или приглушать выбранные категории.",
+      "default": true
+    },
+    {
+      "key": "sb_cat_sponsor",
+      "label": "Спонсорская реклама (sponsor)",
+      "type": "select",
+      "section": "Категории SponsorBlock",
+      "hint": "Оплаченная реклама, интеграции и прямые упоминания спонсоров.",
+      "options": ["Пропускать", "Приглушать", "Выключено"],
+      "default": "Пропускать"
+    },
+    {
+      "key": "sb_cat_selfpromo",
+      "label": "Самореклама (selfpromo)",
+      "type": "select",
+      "section": "Категории SponsorBlock",
+      "hint": "Мерч, донаты, Telegram/соцсети и собственные проекты автора.",
+      "options": ["Пропускать", "Приглушать", "Выключено"],
+      "default": "Пропускать"
+    },
+    {
+      "key": "sb_cat_music_offtopic",
+      "label": "Музыка: немузыкальные фрагменты (music_offtopic)",
+      "type": "select",
+      "section": "Категории SponsorBlock",
+      "hint": "Длинные вступления, диалоги и скетчи внутри музыкальных клипов.",
+      "options": ["Пропускать", "Выключено"],
+      "default": "Пропускать"
+    },
+    {
+      "key": "sb_cat_interaction",
+      "label": "Призыв подписаться / лайк (interaction)",
+      "type": "select",
+      "section": "Категории SponsorBlock",
+      "hint": "Короткие просьбы поставить лайк, подписаться или включить уведомления.",
+      "options": ["Пропускать", "Приглушать", "Выключено"],
+      "default": "Выключено"
+    },
+    {
+      "key": "sb_cat_intro",
+      "label": "Вступление / заставка (intro)",
+      "type": "select",
+      "section": "Категории SponsorBlock",
+      "hint": "Заставки, отбивки и длинные паузы в начале ролика.",
+      "options": ["Пропускать", "Выключено"],
+      "default": "Выключено"
+    },
+    {
+      "key": "sb_cat_outro",
+      "label": "Концовка / титры (outro)",
+      "type": "select",
+      "section": "Категории SponsorBlock",
+      "hint": "Финальные титры и пустое время в конце видео.",
+      "options": ["Пропускать", "Выключено"],
+      "default": "Выключено"
+    },
+    {
+      "key": "sb_cat_preview",
+      "label": "Превью / пересказ (preview)",
+      "type": "select",
+      "section": "Категории SponsorBlock",
+      "hint": "Краткий обзор того, что будет дальше или было ранее.",
+      "options": ["Пропускать", "Выключено"],
+      "default": "Выключено"
+    },
+    {
+      "key": "sb_cat_hook",
+      "label": "Тизер / хук (hook)",
+      "type": "select",
+      "section": "Категории SponsorBlock",
+      "hint": "Нарезка моментов в начале для удержания внимания.",
+      "options": ["Пропускать", "Выключено"],
+      "default": "Выключено"
+    },
+    {
+      "key": "sb_cat_filler",
+      "label": "Лирические отступления / шутки (filler)",
+      "type": "select",
+      "section": "Категории SponsorBlock",
+      "hint": "Агрессивная категория: по умолчанию выключена по рекомендации SponsorBlock.",
+      "options": ["Пропускать", "Выключено"],
+      "default": "Выключено"
+    },
+    {
+      "key": "sb_min_duration",
+      "label": "Мин. длина сегмента (сек)",
+      "type": "number",
+      "section": "Дополнительно (SponsorBlock)",
+      "hint": "Сегменты короче этого значения игнорируются, чтобы не было лишних скачков звука (0–30).",
+      "default": 1
+    },
+    {
+      "key": "sb_api_url",
+      "label": "Сервер SponsorBlock",
+      "type": "text",
+      "section": "Дополнительно (SponsorBlock)",
+      "hint": "Базовый URL API без параметров и слэша в конце (по умолчанию https://sponsor.ajay.app).",
+      "default": "https://sponsor.ajay.app"
+    }
+  ]
 }

@@ -2,6 +2,7 @@ mod account;
 mod media;
 mod player_script;
 mod remote;
+pub mod sponsorblock;
 
 use account::{Account, COOKIES};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -83,6 +84,7 @@ struct State {
     repeat: bool,
     repeat_all: bool,
     playlist: bool,
+    paused_seek: bool,
     played: VecDeque<Track>,
     error: String,
     task: Option<JoinHandle<()>>,
@@ -239,6 +241,7 @@ pub struct Youtube {
     host: Arc<Host>,
     account: Arc<Account>,
     remote: Arc<Remote>,
+    sponsorblock: Arc<sponsorblock::SponsorBlock>,
     state: Mutex<State>,
     ready: OnceCell<()>,
     request: AsyncMutex<()>,
@@ -255,6 +258,10 @@ impl Youtube {
         Self {
             remote: Arc::new(Remote::new(host.clone())),
             account: Arc::new(Account::new(host.clone())),
+            sponsorblock: Arc::new(sponsorblock::SponsorBlock::new(
+                host.clone(),
+                sponsorblock::Config::default(),
+            )),
             host,
             state: Mutex::default(),
             ready: OnceCell::default(),
@@ -265,6 +272,10 @@ impl Youtube {
             closed: AtomicBool::new(false),
             gain: AtomicU32::new(0.475f32.to_bits()),
         }
+    }
+
+    pub fn configure(&self, settings: &serde_json::Map<String, Value>) {
+        self.sponsorblock.configure(settings);
     }
 
     async fn init(&self) -> Result<(), String> {
@@ -474,6 +485,7 @@ impl Youtube {
             }
             if !pause {
                 state.proposal = None;
+                state.paused_seek = false;
                 state.error.clear();
             }
             (active, state.generation, state.task.take(), save_bytes)
@@ -657,6 +669,7 @@ impl Youtube {
         stream: Option<Stream>,
         keep_playing: bool,
         from_search: bool,
+        manual_seek: bool,
     ) -> oneshot::Receiver<Result<Track, String>> {
         let (notify, result) = oneshot::channel();
         let mut state = self.state.lock().unwrap();
@@ -685,6 +698,7 @@ impl Youtube {
                     stream,
                     keep_playing,
                     from_search,
+                    manual_seek,
                     notify,
                 )
                 .await;
@@ -700,6 +714,7 @@ impl Youtube {
         mut stream: Option<Stream>,
         mut keep_playing: bool,
         mut from_search: bool,
+        mut manual_seek: bool,
         notify: oneshot::Sender<Result<Track, String>>,
     ) {
         let mut notify = Some(notify);
@@ -792,6 +807,20 @@ impl Youtube {
             );
             let repeat_source = source.clone();
             let mut sent = false;
+            struct AbortOnDrop(Option<JoinHandle<()>>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    if let Some(task) = self.0.take() {
+                        task.abort();
+                    }
+                }
+            }
+            let manual_seek_pos = if manual_seek { Some(start) } else { None };
+            manual_seek = false;
+            let (sb_guard, sb_task) =
+                self.sponsorblock
+                    .attach(&track.id, !keep_playing, manual_seek_pos);
+            let _sb_task_guard = AbortOnDrop(sb_task);
             // The audio task owns aplay. Dropping it on pause or stop closes the pipe and kills the child.
             let helper = media::mini1_helper(&self.host.data);
             let outcome = media::play(
@@ -800,6 +829,7 @@ impl Youtube {
                 start,
                 helper.as_deref(),
                 &self.host.services,
+                Some(sb_guard),
                 |pos| {
                     let (first, save_bytes) = {
                         let mut state = self.state.lock().unwrap();
@@ -915,6 +945,7 @@ impl Youtube {
                 if repeat_source.ready.elapsed() < Duration::from_secs(1800) {
                     stream = Some(repeat_source);
                 }
+                keep_playing = false;
                 pending.push_front(track);
                 continue;
             }
@@ -1158,6 +1189,7 @@ impl Youtube {
             None,
             false,
             from_search,
+            false,
         );
         drop(lock);
         let track = finished.await.map_err(|_| "Воспроизведение отменено")??;
@@ -1202,6 +1234,7 @@ impl Youtube {
                 let mut state = self.state.lock().unwrap();
                 if state.generation == generation {
                     state.pos = pos;
+                    state.paused_seek = true;
                     self.record_progress(&mut state, false)
                 } else {
                     None
@@ -1211,9 +1244,14 @@ impl Youtube {
                 self.persist_progress_sync(bytes).await;
             }
         } else {
+            let manual_seek = {
+                let mut state = self.state.lock().unwrap();
+                let was_paused_seek = std::mem::take(&mut state.paused_seek);
+                op == "seek" || (op == "resume" && was_paused_seek)
+            };
             let generation = self.halt_transition(pos).await;
             let stream = stream.filter(|st| st.ready.elapsed() < Duration::from_secs(1800));
-            let started = self.launch(generation, vec![track], pos, stream, true, false);
+            let started = self.launch(generation, vec![track], pos, stream, true, false, manual_seek);
             drop(lock);
             match tokio::time::timeout(Duration::from_millis(1200), started).await {
                 Ok(Ok(Ok(_))) | Ok(Err(_)) | Err(_) => {}
@@ -1293,7 +1331,7 @@ impl Youtube {
                     state.related.clear();
                 }
             }
-            let started = self.launch(generation, vec![answer], 0.0, None, false, false);
+            let started = self.launch(generation, vec![answer], 0.0, None, false, false, false);
             drop(lock);
             let track = started.await.map_err(|_| "Воспроизведение отменено")??;
             return Ok(json!({"ok":true,"answer":format!("Включил «{}».",track.title)}));
@@ -1358,7 +1396,7 @@ impl Youtube {
                     state.related = rest;
                 }
             }
-            let started = self.launch(generation, vec![first], 0.0, None, false, false);
+            let started = self.launch(generation, vec![first], 0.0, None, false, false, false);
             drop(lock);
             let track = started.await.map_err(|_| "Воспроизведение отменено")??;
             return Ok(json!({"track": track}));
@@ -1864,7 +1902,7 @@ impl Youtube {
                 state.queue = tracks.into();
             }
         }
-        let finished = self.launch(generation, vec![first], 0.0, None, false, false);
+        let finished = self.launch(generation, vec![first], 0.0, None, false, false, false);
         drop(lock);
         let started = finished.await.map_err(|_| "Воспроизведение отменено")??;
         Ok((started, total))

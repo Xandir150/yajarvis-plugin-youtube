@@ -500,14 +500,15 @@ pub async fn play(
     start: f64,
     helper: Option<&Path>,
     services: &jarvis_home_common::Callback,
+    mut sponsorblock: Option<crate::sponsorblock::TrackGuard>,
     mut progress: impl FnMut(f64),
     volume: impl Fn() -> f32,
 ) -> io::Result<()> {
-    let mut audio = Audio::open(client, stream, start, volume()).await?;
-    let (_, data) = audio
-        .next(volume())
-        .await?
-        .ok_or_else(|| invalid("YouTube не вернул кадры Opus"))?;
+    let duration = stream.duration;
+    let mut audio = Audio::open(client.clone(), stream.clone(), start, volume()).await?;
+    let Some(mut timestamp) = audio.next_ts(volume()).await? else {
+        return Err(invalid("YouTube не вернул кадры Opus"));
+    };
     let mut mixed = Vec::new();
     let mut output = RoomOutput::new(services);
     let mut player: Option<Aplay> = None;
@@ -515,13 +516,65 @@ pub async fn play(
     let mut current_device: Option<String> = None;
     let lead = Duration::from_millis(350);
     let mut next_write = Instant::now();
-    let mut timestamp = start;
-    let mut data = data;
     loop {
+        let mut muted = false;
+        if let Some(sb) = sponsorblock.as_mut() {
+            match sb.action_at(timestamp, duration) {
+                crate::sponsorblock::Action::Skip { uuids, to } => {
+                    sb.mark_skipped(&uuids);
+                    let target = if duration > 0.0 { to.min(duration) } else { to };
+                    log::info!("SponsorBlock: пропуск {timestamp:.1} -> {target:.1} с");
+                    if duration > 0.0 && target >= duration - 0.5 {
+                        progress(duration);
+                        break;
+                    }
+                    if target > timestamp + 0.25 {
+                        let target_gain = volume();
+                        let jumped = if target - timestamp <= 8.0 {
+                            audio.skip_until(target, target_gain).await
+                        } else {
+                            match Audio::open(client.clone(), stream.clone(), target, target_gain).await {
+                                Ok(mut next_audio) => match next_audio.next_ts(target_gain).await {
+                                    Ok(ts) => {
+                                        audio = next_audio;
+                                        Ok(ts)
+                                    }
+                                    Err(err) => Err(err),
+                                },
+                                Err(err) => Err(err),
+                            }
+                        };
+                        match jumped {
+                            Ok(Some(next_ts)) => {
+                                timestamp = next_ts;
+                                next_write = Instant::now();
+                                progress(target);
+                                continue;
+                            }
+                            Ok(None) => {
+                                progress(duration.max(target));
+                                break;
+                            }
+                            Err(err) => {
+                                log::warn!("SponsorBlock: не удалось перемотать ({err}), продолжаю воспроизведение");
+                            }
+                        }
+                    }
+                }
+                crate::sponsorblock::Action::Mute => {
+                    muted = true;
+                    audio.silence_current();
+                }
+                crate::sponsorblock::Action::None => {}
+            }
+        }
         if !(output.active && output.paced) && let Some(deadline) = next_write.checked_sub(lead) {
             tokio::time::sleep_until(deadline.into()).await;
         }
-        let local = output.route(data).await;
+        let local = {
+            let data = audio.frame();
+            output.route(data).await
+        };
         if player.is_none() || current_device != output.device {
             let _ = stdin.take();
             let _ = player.take();
@@ -542,19 +595,21 @@ pub async fn play(
             player = Some(guard);
             current_device = output.device.clone();
         }
+        let frame_len = audio.frame().len();
         let mono = helper.is_some() && current_device.is_none();
         if let Some(ref mut pipe) = stdin {
-            write_frame(pipe, local.as_deref().unwrap_or(data), &mut mixed, mono).await?;
+            write_frame(pipe, local.as_deref().unwrap_or(audio.frame()), &mut mixed, mono).await?;
         }
         // Group playback is already paced by the core's synchronized clock.
         if output.active && output.paced {
             next_write = Instant::now();
         } else {
-            next_write = next_write.max(Instant::now()) + Duration::from_secs_f64(data.len() as f64 / BYTES_PER_SEC);
+            next_write = next_write.max(Instant::now()) + Duration::from_secs_f64(frame_len as f64 / BYTES_PER_SEC);
         }
         progress((timestamp - lead.as_secs_f64()).max(start));
-        let Some(next) = audio.next(volume()).await? else { break };
-        (timestamp, data) = next;
+        let next_gain = if muted { 0.0 } else { volume() };
+        let Some(next_ts) = audio.next_ts(next_gain).await? else { break };
+        timestamp = next_ts;
     }
     // Drain in playback order only on natural EOF. Dropping this task on
     // pause, seek or stop must not replay old frames on the next track.
@@ -608,6 +663,7 @@ pub struct Audio {
     packet: Vec<u8>,
     pcm: Vec<f32>,
     out: Vec<u8>,
+    last_len: usize,
 }
 impl Audio {
     pub async fn open(client: Client, stream: Stream, start: f64, gain: f32) -> io::Result<Self> {
@@ -649,16 +705,31 @@ impl Audio {
             packet,
             pcm: vec![0.0; MAX_FRAME_SAMPLES * CHANNELS],
             out: vec![0; MAX_FRAME_SAMPLES * CHANNELS * 2],
+            last_len: 0,
         })
     }
 
-    pub async fn next(&mut self, target: f32) -> io::Result<Option<(f64, &[u8])>> {
+    pub fn frame(&self) -> &[u8] {
+        &self.out[..self.last_len]
+    }
+
+    pub fn silence_current(&mut self) {
+        self.out[..self.last_len].fill(0);
+    }
+
+    pub async fn skip_until(&mut self, target_sec: f64, target_gain: f32) -> io::Result<Option<f64>> {
+        self.start = target_sec.max(self.start);
+        self.next_ts(target_gain).await
+    }
+
+    pub async fn next_ts(&mut self, target: f32) -> io::Result<Option<f64>> {
         loop {
             let frame = match self.first.take() {
                 Some(frame) => Some(frame),
                 None => self.webm.next(&mut self.packet).await?,
             };
             let Some((len, timestamp)) = frame else {
+                self.last_len = 0;
                 return Ok(None);
             };
             let sec = (timestamp as f64 / 1000.0).max(0.0);
@@ -681,8 +752,14 @@ impl Audio {
                 let scaled = (limited * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
                 bytes.copy_from_slice(&scaled.to_le_bytes());
             }
-            return Ok(Some((sec, &self.out[..samples * 2])));
+            self.last_len = samples * 2;
+            return Ok(Some(sec));
         }
+    }
+
+    #[cfg(test)]
+    pub async fn next(&mut self, target: f32) -> io::Result<Option<(f64, &[u8])>> {
+        Ok(self.next_ts(target).await?.map(|sec| (sec, &self.out[..self.last_len])))
     }
 }
 
