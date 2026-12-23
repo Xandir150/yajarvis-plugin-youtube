@@ -1966,12 +1966,10 @@ impl Youtube {
         }
         {
             let mut cache = self.library_cache.lock().await;
-            if let Some((at, list)) = cache.liked.as_mut() {
+            if liked {
+                cache.liked = None;
+            } else if let Some((_, list)) = cache.liked.as_mut() {
                 list.retain(|t| t.id != id);
-                if liked {
-                    list.insert(0, track.clone());
-                }
-                *at = Instant::now();
             }
         }
         Ok(json!({"id": id, "liked": liked, "track": track}))
