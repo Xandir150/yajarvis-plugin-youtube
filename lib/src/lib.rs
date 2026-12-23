@@ -28,6 +28,8 @@ use tokio::{
 
 const HISTORY: &str = "youtube-progress.json";
 const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(300);
+// Leave time for account refresh and the response within the 30-second music RPC.
+const LIBRARY_FETCH_TIMEOUT: Duration = Duration::from_secs(24);
 
 #[derive(Default)]
 struct LibraryCache {
@@ -1562,7 +1564,7 @@ impl Youtube {
         let liked_fut = async {
             match cached_liked {
                 Some(v) => Ok(v),
-                None => self.remote.liked_tracks(headers.clone(), 100).await,
+                None => self.fetch_liked_tracks(headers.clone()).await,
             }
         };
         let playlists_fut = async {
@@ -1641,7 +1643,12 @@ impl Youtube {
             }
         }
         let headers = self.auth_headers().await.unwrap_or_default();
-        let tracks = self.remote.playlist_tracks(&id, headers, 100).await?;
+        let tracks = tokio::time::timeout(
+            LIBRARY_FETCH_TIMEOUT,
+            self.remote.playlist_tracks(&id, headers),
+        )
+        .await
+        .map_err(|_| "YouTube не успел загрузить все страницы плейлиста")??;
         let mut cache = self.library_cache.lock().await;
         if cache.items.len() >= 24 {
             cache.items.clear();
@@ -1650,6 +1657,12 @@ impl Youtube {
             .items
             .insert(id, (Instant::now(), tracks.clone()));
         Ok(tracks)
+    }
+
+    async fn fetch_liked_tracks(&self, headers: HeaderMap) -> Result<Vec<Track>, String> {
+        tokio::time::timeout(LIBRARY_FETCH_TIMEOUT, self.remote.liked_tracks(headers))
+            .await
+            .map_err(|_| "YouTube не успел загрузить все страницы лайков")?
     }
 
     async fn play_liked_op(self: &Arc<Self>, args: &Value) -> Result<Value, String> {
@@ -1669,7 +1682,7 @@ impl Youtube {
         let tracks = match cached {
             Some(v) => v,
             None => {
-                let fresh = self.remote.liked_tracks(headers, 100).await?;
+                let fresh = self.fetch_liked_tracks(headers).await?;
                 {
                     let mut st = self.state.lock().unwrap();
                     st.liked_ids = fresh.iter().map(|t| t.id.clone()).collect();
@@ -1863,7 +1876,7 @@ impl Youtube {
         };
         let tracks = match cached {
             Some(v) => Ok(v),
-            None => self.remote.liked_tracks(headers, 100).await,
+            None => self.fetch_liked_tracks(headers).await,
         };
         if let Ok(tracks) = tracks {
             {
