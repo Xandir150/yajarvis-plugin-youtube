@@ -1401,14 +1401,21 @@ impl Youtube {
                 Ok(self.state.lock().unwrap().snapshot(radio))
             }
             "play" | "play_id" | "queue_play" | "next" | "resume_saved" => self.launch_query(op, args).await,
-            "library" => self.load_library(args["refresh"] == true).await,
+            "library" => self.load_library(
+                args["refresh"] == true,
+                args["offset"].as_u64().unwrap_or(0) as usize,
+                args["limit"].as_u64().unwrap_or(50) as usize,
+            ).await,
             "playlist_items" => {
                 let raw_id = text(&args["id"]);
                 let id = normalize_playlist_id(&raw_id).unwrap_or_else(|| raw_id.trim().to_string());
                 let tracks = self
                     .load_playlist_items(&id, args["refresh"] == true)
                     .await?;
-                Ok(json!({"id": id, "tracks": tracks}))
+                let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+                let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+                let total = tracks.len();
+                Ok(json!({"id": id, "tracks": Self::page_tracks(tracks, offset, limit), "total": total}))
             }
             "play_liked" => self.play_liked_op(args).await,
             "play_playlist" => self.play_playlist_op(args).await,
@@ -1538,7 +1545,7 @@ impl Youtube {
         self.account.headers(false).await
     }
 
-    async fn load_library(&self, refresh: bool) -> Result<Value, String> {
+    async fn load_library(&self, refresh: bool, offset: usize, limit: usize) -> Result<Value, String> {
         let headers = self.auth_headers().await?;
         if headers.is_empty() {
             return Ok(json!({"signed_in": false, "liked": [], "playlists": []}));
@@ -1620,9 +1627,12 @@ impl Youtube {
         if !error.is_empty() && liked.is_empty() && playlists.is_empty() {
             return Err(error);
         }
+        let liked_total = liked.len();
+        let liked = liked.into_iter().skip(offset).take(limit.max(1)).collect::<Vec<_>>();
         let mut out = json!({
             "signed_in": true,
             "liked": liked,
+            "liked_total": liked_total,
             "playlists": playlists
         });
         if !error.is_empty() {
@@ -1657,6 +1667,10 @@ impl Youtube {
             .items
             .insert(id, (Instant::now(), tracks.clone()));
         Ok(tracks)
+    }
+
+    fn page_tracks(tracks: Vec<Track>, offset: usize, limit: usize) -> Vec<Track> {
+        tracks.into_iter().skip(offset).take(limit.max(1)).collect()
     }
 
     async fn fetch_liked_tracks(&self, headers: HeaderMap) -> Result<Vec<Track>, String> {
