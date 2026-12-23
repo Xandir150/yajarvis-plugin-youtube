@@ -697,41 +697,22 @@ impl Remote {
         &self,
         playlist_id: &str,
         headers: &HeaderMap,
-        limit: usize,
     ) -> Result<Vec<Track>, String> {
-        let max_s = limit.min(50).to_string();
-        let data = self
-            .data_api_get(
-                "playlistItems",
-                &[
+        collect_playlist_pages(
+            |token: Option<String>| async move {
+                let mut query = vec![
                     ("part", "snippet"),
                     ("playlistId", playlist_id),
-                    ("maxResults", &max_s),
-                ],
-                headers,
-            )
-            .await?;
-        Ok(parse_data_api_tracks(&data["items"], false, limit))
-    }
-
-    async fn data_api_liked(
-        &self,
-        headers: &HeaderMap,
-        limit: usize,
-    ) -> Result<Vec<Track>, String> {
-        let max_s = limit.min(50).to_string();
-        let data = self
-            .data_api_get(
-                "videos",
-                &[
-                    ("part", "snippet"),
-                    ("myRating", "like"),
-                    ("maxResults", &max_s),
-                ],
-                headers,
-            )
-            .await?;
-        Ok(parse_data_api_tracks(&data["items"], true, limit))
+                    ("maxResults", "50"),
+                ];
+                if let Some(token) = token.as_deref() {
+                    query.push(("pageToken", token));
+                }
+                self.data_api_get("playlistItems", &query, headers).await
+            },
+            append_data_api_tracks,
+        )
+        .await
     }
 
     pub async fn playlists(&self, headers: HeaderMap) -> Result<Vec<Playlist>, String> {
@@ -779,96 +760,56 @@ impl Remote {
         Ok(Vec::new())
     }
 
+    async fn browse_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        headers: &HeaderMap,
+    ) -> Result<Vec<Track>, String> {
+        let browse_id = if playlist_id.starts_with("FE") || playlist_id.starts_with("VL") {
+            playlist_id.to_owned()
+        } else {
+            format!("VL{playlist_id}")
+        };
+        collect_playlist_pages(
+            |token| {
+                let body = match token {
+                    Some(token) => json!({"continuation": token}),
+                    None => json!({"browseId": browse_id}),
+                };
+                self.browse_request(body, headers.clone())
+            },
+            append_browse_playlist_tracks,
+        )
+        .await
+    }
+
     pub async fn playlist_tracks(
         &self,
         playlist_id: &str,
         headers: HeaderMap,
-        max_tracks: usize,
     ) -> Result<Vec<Track>, String> {
         let playlist_id = normalize_playlist_id(playlist_id)
             .ok_or("Неверный ID плейлиста YouTube")?;
-        let browse_id = if playlist_id.starts_with("FE") || playlist_id.starts_with("VL") {
-            playlist_id.clone()
-        } else {
-            format!("VL{playlist_id}")
-        };
-        let limit = max_tracks.clamp(1, 100);
-        let bearer = has_bearer(&headers);
-        let mut tracks = Vec::new();
-        let mut seen = HashSet::new();
-        let mut visited_tokens = HashSet::new();
-        let mut body = json!({"browseId": browse_id});
-        let mut first_err: Option<String> = None;
-        for page_idx in 0..3 {
-            match self.browse_request(body, headers.clone()).await {
-                Ok(page) => {
-                    let content = browse_contents(&page);
-                    organic_limit(content, &mut tracks, &mut seen, 0, limit);
-                    if tracks.len() >= limit {
-                        break;
-                    }
-                    let Some(token) = continuation_token(content) else {
-                        break;
-                    };
-                    if !visited_tokens.insert(token.clone()) {
-                        break;
-                    }
-                    body = json!({"continuation": token});
-                }
-                Err(e) if e.contains("войти заново") => return Err(e),
-                Err(e) => {
-                    if page_idx == 0 {
-                        first_err = Some(e);
-                    }
-                    break;
-                }
-            }
-        }
-        if tracks.is_empty() && bearer && !matches!(playlist_id.as_str(), "LM" | "LL") {
-            match self.data_api_playlist_items(&playlist_id, &headers, limit).await {
-                Ok(api_tracks) if !api_tracks.is_empty() => return Ok(api_tracks),
-                Ok(_) if first_err.is_none() => return Ok(Vec::new()),
-                Err(e) if e.contains("войти заново") => return Err(e),
-                _ => {}
-            }
-        }
-        if tracks.is_empty()
-            && let Some(err) = first_err
+        let browse = self.browse_playlist_tracks(&playlist_id, &headers).await;
+        if !has_bearer(&headers)
+            || matches!(playlist_id.as_str(), "LM" | "LL")
+            || browse.as_ref().is_ok_and(|tracks| !tracks.is_empty())
+            || browse.as_ref().is_err_and(|e| e.contains("войти заново"))
         {
-            return Err(err);
+            return browse;
         }
-        Ok(tracks)
+        match self.data_api_playlist_items(&playlist_id, &headers).await {
+            Ok(tracks) if !tracks.is_empty() => Ok(tracks),
+            Err(e) if e.contains("войти заново") => Err(e),
+            _ => browse,
+        }
     }
 
-    pub async fn liked_tracks(
-        &self,
-        headers: HeaderMap,
-        max_tracks: usize,
-    ) -> Result<Vec<Track>, String> {
+    pub async fn liked_tracks(&self, headers: HeaderMap) -> Result<Vec<Track>, String> {
         if headers.is_empty() {
             return Err("Войдите в аккаунт YouTube в настройках".into());
         }
-        let bearer = has_bearer(&headers);
-        let mut last_err: Option<String> = None;
-        for id in ["LM", "LL"] {
-            match self.playlist_tracks(id, headers.clone(), max_tracks).await {
-                Ok(tracks) if !tracks.is_empty() => return Ok(tracks),
-                Ok(_) => {}
-                Err(e) if e.contains("войти заново") => return Err(e),
-                Err(e) => last_err = Some(e),
-            }
-        }
-        if bearer {
-            match self.data_api_liked(&headers, max_tracks).await {
-                Ok(tracks) => return Ok(tracks),
-                Err(e) if e.contains("войти заново") => return Err(e),
-                Err(e) => last_err = last_err.or(Some(e)),
-            }
-        }
-        if let Some(err) = last_err {
-            return Err(err);
-        }
-        Ok(Vec::new())
+        self.browse_playlist_tracks("LM", &headers).await
     }
 
     pub async fn search_playlists(
@@ -1265,26 +1206,43 @@ fn shorts_label(title: &str, author: &str) -> bool {
         || author.ends_with("_shorts") || author.ends_with(" shorts")
 }
 
-fn parse_data_api_tracks(items: &Value, direct_video: bool, limit: usize) -> Vec<Track> {
-    let mut out = Vec::new();
+async fn collect_playlist_pages<Fut>(
+    mut fetch: impl FnMut(Option<String>) -> Fut,
+    mut append: impl FnMut(&Value, &mut Vec<Track>, &mut HashSet<String>) -> Option<String>,
+) -> Result<Vec<Track>, String>
+where
+    Fut: Future<Output = Result<Value, String>> + Send,
+{
+    let mut tracks = Vec::new();
     let mut seen = HashSet::new();
-    for item in items.as_array().into_iter().flatten() {
-        if out.len() >= limit {
-            break;
-        }
-        let id = if direct_video {
-            item["id"].as_str()
-        } else {
-            item["snippet"]["resourceId"]["videoId"].as_str()
+    let mut visited = HashSet::new();
+    let mut token = None;
+    loop {
+        let page = fetch(token).await?;
+        let Some(next) = append(&page, &mut tracks, &mut seen) else {
+            return Ok(tracks);
         };
-        let Some(id) = id.filter(|s| valid_id(s)) else {
+        if !visited.insert(next.clone()) {
+            return Err("YouTube повторил страницу плейлиста".into());
+        }
+        token = Some(next);
+    }
+}
+
+fn append_data_api_tracks(
+    page: &Value,
+    out: &mut Vec<Track>,
+    seen: &mut HashSet<String>,
+) -> Option<String> {
+    for item in page["items"].as_array().into_iter().flatten() {
+        let Some(id) = item["snippet"]["resourceId"]["videoId"]
+            .as_str()
+            .filter(|s| valid_id(s))
+        else {
             continue;
         };
         let title = item["snippet"]["title"].as_str().unwrap_or("").trim();
         if title.is_empty() || matches!(title, "Deleted video" | "Private video") {
-            continue;
-        }
-        if !seen.insert(id.to_string()) {
             continue;
         }
         let author = item["snippet"]["videoOwnerChannelTitle"]
@@ -1293,14 +1251,29 @@ fn parse_data_api_tracks(items: &Value, direct_video: bool, limit: usize) -> Vec
             .unwrap_or("")
             .trim()
             .to_string();
-        if shorts_metadata(item, 0) || shorts_label(title, &author) { continue; }
+        if shorts_metadata(item, 0) || shorts_label(title, &author) || !seen.insert(id.to_string()) {
+            continue;
+        }
         out.push(Track {
             id: id.to_string(),
             title: title.chars().take(300).collect(),
             author: author.chars().take(300).collect(),
         });
     }
-    out
+    page["nextPageToken"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+}
+
+fn append_browse_playlist_tracks(
+    page: &Value,
+    tracks: &mut Vec<Track>,
+    seen: &mut HashSet<String>,
+) -> Option<String> {
+    let content = browse_contents(page);
+    organic_limit(content, tracks, seen, 0, usize::MAX);
+    continuation_token(content)
 }
 pub(crate) fn browse_contents<'a>(root: &'a Value) -> &'a Value {
     fn find_shelf<'a>(value: &'a Value, depth: u8) -> Option<&'a Value> {
@@ -1752,8 +1725,11 @@ pub(crate) fn organic_limit(
                 "richGridRenderer",
                 "richShelfRenderer",
                 "twoColumnBrowseResultsRenderer",
+                "onResponseReceivedCommands",
+                "onResponseReceivedEndpoints",
                 "onResponseReceivedActions",
                 "appendContinuationItemsAction",
+                "reloadContinuationItemsCommand",
                 "continuationItems",
                 "tabs",
                 "tabRenderer",
@@ -2915,6 +2891,82 @@ mod tests {
         assert_eq!(tracks[0].title, "Track One");
         assert_eq!(tracks[0].author, "Artist One");
         assert_eq!(continuation_token(shelf).as_deref(), Some("NEXT_PAGE_TOK"));
+    }
+
+    #[tokio::test]
+    async fn collects_playlist_tracks_past_three_browse_pages() {
+        let tracks = collect_playlist_pages(
+            |token: Option<String>| async move {
+                let start = token.map_or(0, |t| t.parse::<usize>().unwrap());
+                let mut rows: Vec<_> = (start..start + 45)
+                    .map(|i| json!({"playlistVideoRenderer": {
+                        "videoId": format!("v{i:010}"),
+                        "title": {"simpleText": "Track"}
+                    }}))
+                    .collect();
+                if start < 135 {
+                    rows.push(json!({"continuationItemRenderer": {"continuationEndpoint": {
+                        "continuationCommand": {"token": (start + 45).to_string()}
+                    }}}));
+                }
+                Ok(match start {
+                    0 => json!({"playlistVideoListRenderer": {"contents": rows}}),
+                    45 => json!({"onResponseReceivedCommands": [
+                        {"reloadContinuationItemsCommand": {"continuationItems": rows}}
+                    ]}),
+                    _ => json!({"onResponseReceivedActions": [
+                        {"appendContinuationItemsAction": {"continuationItems": rows}}
+                    ]}),
+                })
+            },
+            append_browse_playlist_tracks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tracks.len(), 180);
+        assert_eq!(tracks[45].id, "v0000000045");
+        assert_eq!(tracks[179].id, "v0000000179");
+    }
+
+    #[tokio::test]
+    async fn data_api_playlist_continues_after_filtering_and_deduplicates_between_pages() {
+        let tracks = collect_playlist_pages(
+            |token: Option<String>| async move {
+                let (ids, next) = match token.as_deref() {
+                    None => (0..50, Some("second")),
+                    Some("second") => (44..45, Some("third")),
+                    Some("third") => (50..70, None),
+                    _ => panic!("unexpected continuation"),
+                };
+                let items: Vec<_> = ids
+                    .map(|i| {
+                        let id = format!("v{i:010}");
+                        let title = if (45..50).contains(&i) { "#Shorts" } else { "Track" };
+                        json!({"snippet": {
+                            "title": title,
+                            "resourceId": {"videoId": id}
+                        }})
+                    })
+                    .collect();
+                Ok(json!({"items": items, "nextPageToken": next}))
+            },
+            append_data_api_tracks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tracks.len(), 65);
+        assert_eq!(tracks[44].id, "v0000000044");
+        assert_eq!(tracks[45].id, "v0000000050");
+    }
+
+    #[tokio::test]
+    async fn repeated_playlist_page_returns_error() {
+        let result = collect_playlist_pages(
+            |_| async { Ok(json!({"nextPageToken": "same"})) },
+            append_data_api_tracks,
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), "YouTube повторил страницу плейлиста");
     }
 
     #[test]
