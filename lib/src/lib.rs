@@ -1442,7 +1442,7 @@ impl Youtube {
             "library" => self.load_library(
                 args["refresh"] == true,
                 args["offset"].as_u64().unwrap_or(0) as usize,
-                args["limit"].as_u64().unwrap_or(50) as usize,
+                Self::page_limit(args),
             ).await,
             "playlist_items" => {
                 let raw_id = text(&args["id"]);
@@ -1451,7 +1451,7 @@ impl Youtube {
                     .load_playlist_items(&id, args["refresh"] == true)
                     .await?;
                 let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-                let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+                let limit = Self::page_limit(args);
                 let total = tracks.len();
                 Ok(json!({"id": id, "tracks": Self::page_tracks(tracks, offset, limit), "total": total}))
             }
@@ -1706,6 +1706,11 @@ impl Youtube {
             .items
             .insert(id, (Instant::now(), tracks.clone()));
         Ok(tracks)
+    }
+
+    /// Ядро до 0.11.3 не листает списки и `limit` не передаёт: ему отдаём сразу всё, как раньше.
+    fn page_limit(args: &Value) -> usize {
+        args["limit"].as_u64().map_or(1000, |n| n as usize)
     }
 
     fn page_tracks(tracks: Vec<Track>, offset: usize, limit: usize) -> Vec<Track> {
@@ -2310,6 +2315,12 @@ fn describe(track: &Track) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_core_without_paging_gets_the_whole_list() {
+        assert_eq!(Youtube::page_limit(&json!({"id": "PL1"})), 1000);
+        assert_eq!(Youtube::page_limit(&json!({"limit": 50})), 50);
+    }
 
     #[test]
     fn mix_topup_preserves_manual_edits_excludes_duplicates_and_caps_the_queue() {
