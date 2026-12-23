@@ -1,7 +1,7 @@
 {
   "id": "youtube",
   "name": "YouTube",
-  "version": "1.1.15",
+  "version": "1.1.16",
   "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты, вход в аккаунт и пропуск рекламы через SponsorBlock.",
   "kind": "rust",
   "main": "plugin",

@@ -464,6 +464,21 @@ impl Remote {
         Ok(parse_youtube_suggestions(&body))
     }
 
+    // Keep both pages on the Songs endpoint. A generic video search can
+    // also return interviews, clips and podcasts for the very same artist.
+    pub async fn search_songs(&self, query: &str, continuation: &str) -> Result<SearchPage, String> {
+        let client = self.host.client().await?;
+        let mut body = json!({"context": {"client": web_remix()}});
+        if continuation.is_empty() {
+            body["query"] = query.into();
+            body["params"] = "EgWKAQIIAWoKEAkQChAFEAMQBA==".into();
+        } else {
+            body["continuation"] = continuation.into();
+        }
+        let data = post_music(&client, "search", &body, HeaderMap::new()).await?;
+        Ok(parse_song_page(&data))
+    }
+
     pub async fn search_filtered(
         &self,
         query: &str,
@@ -2751,6 +2766,37 @@ fn parse_search_correction(value: &Value) -> Option<SearchCorrection> {
     None
 }
 
+fn parse_song_page(data: &Value) -> SearchPage {
+    let mut page = SearchPage {
+        correction: parse_search_correction(&data["contents"]),
+        ..Default::default()
+    };
+    let Some(shelf) = data["continuationContents"].get("musicShelfContinuation")
+        .or_else(|| find(&data["contents"], "musicShelfRenderer", 0))
+    else { return page };
+    let mut seen = HashSet::new();
+    for row in shelf["contents"].as_array().into_iter().flatten() {
+        let item = &row["musicResponsiveListItemRenderer"];
+        // Only accept the type attached to this row's play target. Menus
+        // may link to other content, including a track for a video clip.
+        let Some(target) = find(&item["overlay"], "watchEndpoint", 0)
+            .or_else(|| find(&item["flexColumns"][0], "watchEndpoint", 0))
+        else { continue };
+        if find(target, "musicVideoType", 0).and_then(Value::as_str) != Some("MUSIC_VIDEO_TYPE_ATV") {
+            continue;
+        }
+        if let Some(mut song) = ytm_list_item(item, true, false, true)
+            && target["videoId"] == song.id
+            && seen.insert(song.id.clone())
+        {
+            song.kind = "track".into();
+            page.items.push(song);
+        }
+    }
+    page.continuation = continuation_token(&shelf["continuations"]).unwrap_or_default();
+    page
+}
+
 pub(crate) fn parse_search_page(data: &Value, want_kind: &str) -> SearchPage {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
@@ -4167,6 +4213,59 @@ mod tests {
             parse_youtube_suggestions(jsonp),
             vec!["зима в сердце", "зима в сердце караоке"]
         );
+    }
+
+    #[test]
+    fn songs_use_the_play_target_and_keep_only_unique_tracks_on_both_pages() {
+        let row = |id: &str, title: &str, kind: &str| json!({"musicResponsiveListItemRenderer": {
+            "playlistItemData":{"videoId":id},
+            "overlay":{"playNavigationEndpoint":{"watchEndpoint":{"videoId":id,
+                "watchEndpointMusicSupportedConfigs":{"watchEndpointMusicConfig":{"musicVideoType":kind}}
+            }}},
+            "flexColumns":[
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":title}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Исполнитель • 0:42"}]}}}
+            ],
+            "menu":{"musicVideoType":"MUSIC_VIDEO_TYPE_ATV"}
+        }});
+        let song = row("abc01234567", "Песня", "MUSIC_VIDEO_TYPE_ATV");
+        let shelf = json!({"contents":[
+            song, song,
+            row("vid01234567", "Official Audio", "MUSIC_VIDEO_TYPE_OMV"),
+            row("pod01234567", "Подкаст", "MUSIC_VIDEO_TYPE_PODCAST_EPISODE"),
+            row("sht01234567", "#Shorts", "MUSIC_VIDEO_TYPE_ATV"),
+            row("unk01234567", "Ролик", ""),
+            {"videoRenderer":{"videoId":"def01234567"}},
+            {"playlistRenderer":{"playlistId":"PL12345"}}
+        ],"continuations":[{"nextContinuationData":{"continuation":"page2"}}]});
+        for data in [json!({"contents":{"musicShelfRenderer":shelf}}),
+                     json!({"continuationContents":{"musicShelfContinuation":shelf}})] {
+            let page = parse_song_page(&data);
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].kind, "track");
+            assert_eq!(page.items[0].duration, "0:42");
+            assert_eq!(page.continuation, "page2");
+            assert!(page.chips.is_empty());
+        }
+        assert!(parse_song_page(&json!({"contents":{"videoRenderer":{}}})).items.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "live YouTube Music search verification"]
+    async fn live_song_search_and_continuation() {
+        let dir = std::env::temp_dir().join("jarvis-yt-song-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let host = Arc::new(Host::new(Arc::new(|_, _| Box::pin(async { Ok(json!({})) })), dir));
+        let remote = Remote::new(host);
+        let query = std::env::var("YAJARVIS_YT_TEST_QUERY").unwrap_or_else(|_| "Queen".into());
+        let first = remote.search_songs(&query, "").await.unwrap();
+        assert!(!first.continuation.is_empty());
+        let second = remote.search_songs(&query, &first.continuation).await.unwrap();
+        for page in [&first, &second] {
+            assert!(!page.items.is_empty());
+            assert!(page.items.iter().all(|i| i.kind == "track" && !i.is_short && !i.title.is_empty()));
+        }
+        assert!(second.items.iter().any(|i| !first.items.iter().any(|f| f.id == i.id)));
     }
 
     #[tokio::test]

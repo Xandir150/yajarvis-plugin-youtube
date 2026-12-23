@@ -2074,6 +2074,16 @@ impl Youtube {
         if query.len() > 2048 || continuation.len() > 8192 {
             return Err("Слишком длинный запрос".into());
         }
+        if args["type"] == "music" || args["sort"] == "music" {
+            if continuation.is_empty() && (video_id(&query).is_some() || playlist_id_from_url(&query).is_some()) {
+                return Err("Для поиска музыки введите название трека или исполнителя.".into());
+            }
+            let page = self.remote.search_songs(&query, &continuation).await?;
+            return Ok(json!({
+                "query": query, "music_only": true, "items": page.items,
+                "continuation": page.continuation, "chips": [], "correction": page.correction
+            }));
+        }
         let kind = match text(&args["type"]).trim() {
             "playlist" => "playlist",
             "shorts" => "shorts",
