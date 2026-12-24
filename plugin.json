@@ -16,6 +16,13 @@
   "homepage": "https://github.com/newfpv/yajarvis-plugin-youtube",
   "settings": [
     {
+      "key": "music_first",
+      "label": "Сначала искать в YouTube Music",
+      "type": "bool",
+      "hint": "На запрос включится трек, а не обзор или геймплей с похожим названием. Если в YouTube Music ничего нет, поиск идёт по обычному YouTube.",
+      "default": false
+    },
+    {
       "key": "sb_enabled",
       "label": "Включить SponsorBlock",
       "type": "bool",

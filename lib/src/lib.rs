@@ -250,6 +250,7 @@ pub struct Youtube {
     wake: Notify,
     closed: AtomicBool,
     gain: AtomicU32,
+    music_first: AtomicBool,
 }
 
 impl Youtube {
@@ -271,11 +272,13 @@ impl Youtube {
             wake: Notify::new(),
             closed: AtomicBool::new(false),
             gain: AtomicU32::new(0.475f32.to_bits()),
+            music_first: AtomicBool::new(false),
         }
     }
 
     pub fn configure(&self, settings: &serde_json::Map<String, Value>) {
         self.sponsorblock.configure(settings);
+        self.music_first.store(settings.get("music_first").and_then(Value::as_bool).unwrap_or(false), Ordering::Release);
     }
 
     async fn init(&self) -> Result<(), String> {
@@ -544,6 +547,13 @@ impl Youtube {
         }
         if let Some(id) = video_id(query).or_else(|| valid_id(query).then(|| query.into())) {
             return Ok(vec![Track::from_id(id)]);
+        }
+        if self.music_first.load(Ordering::Acquire) {
+            match self.remote.search_music(query).await {
+                Ok(results) if !results.is_empty() => return Ok(results),
+                Ok(_) => {}
+                Err(error) => log::debug!("YouTube: поиск в YouTube Music не удался: {error}"),
+            }
         }
         if personal {
             let headers = self.account.web_headers();

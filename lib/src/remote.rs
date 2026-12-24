@@ -408,6 +408,27 @@ impl Remote {
                 return Ok(result);
             }
         }
+        let music = self.search_music(query).await?;
+        if !music.is_empty() {
+            return Ok(music);
+        }
+        let visitor = self.cached_visitor().unwrap_or_default();
+        let vr_body = json!({"context":{"client":vr_client(&visitor)},"query":query});
+        if let Ok(data) = post(&client, "search", VR_AGENT, &vr_body, HeaderMap::new()).await {
+            self.note_visitor(&data);
+            let mut result = vec![];
+            organic(&data["contents"], &mut result, &mut HashSet::new(), 0);
+            if !result.is_empty() {
+                promote_studio_audio(query, &mut result);
+                return Ok(result);
+            }
+        }
+        Ok(vec![])
+    }
+
+    /// Общий поиск YouTube Music: треки и клипы без обзоров и геймплея.
+    pub async fn search_music(&self, query: &str) -> Result<Vec<Track>, String> {
+        let client = self.host.client().await?;
         for params in [None, Some("EgWKAQIQAWoKEAkQChAFEAMQBA==")] {
             let mut ytm_body = json!({"context":{"client":web_remix()},"query":query});
             if let Some(p) = params {
@@ -420,17 +441,6 @@ impl Remote {
                     promote_studio_audio(query, &mut result);
                     return Ok(result);
                 }
-            }
-        }
-        let visitor = self.cached_visitor().unwrap_or_default();
-        let vr_body = json!({"context":{"client":vr_client(&visitor)},"query":query});
-        if let Ok(data) = post(&client, "search", VR_AGENT, &vr_body, HeaderMap::new()).await {
-            self.note_visitor(&data);
-            let mut result = vec![];
-            organic(&data["contents"], &mut result, &mut HashSet::new(), 0);
-            if !result.is_empty() {
-                promote_studio_audio(query, &mut result);
-                return Ok(result);
             }
         }
         Ok(vec![])
