@@ -20,7 +20,7 @@ base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 
-[target.'cfg(all(target_arch = "arm", target_env = "musl"))'.dependencies]
+[target.'cfg(any(all(target_arch = "arm", target_env = "musl"), target_os = "android"))'.dependencies]
 rquickjs = { version = "0.12", features = ["bindgen"] }
 
 [target.'cfg(unix)'.dependencies]
