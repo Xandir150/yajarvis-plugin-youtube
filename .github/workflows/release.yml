@@ -33,3 +33,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes "Плагин для YaJarvis. Устанавливается из каталога в панели колонки."
+
+  # Отдельная задача: сбой сборки под Android не задерживает релиз arm64 и armv7.
+  android:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup target add aarch64-linux-android
+      - run: sudo apt-get install -y libclang-dev ninja-build cmake >/dev/null
+      - name: Build
+        run: PLUGIN_ARCHES=android-arm64 sh build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-android
+          path: dist/*
+      - name: Add to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS --dir release
+          grep -v jarvis-plugin-android-arm64.zip release/SHA256SUMS > SHA256SUMS
+          cat dist/SHA256SUMS >> SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" dist/jarvis-plugin-android-arm64.zip SHA256SUMS --clobber
